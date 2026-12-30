@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build
+        run: cargo build --workspace
+      - name: Unit and self-contained integration tests
+        run: cargo test --workspace
+
+  integration:
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install test server dependencies
+        run: |
+          python3 -m pip install --user pyftpdlib pyOpenSSL
+          sudo apt-get update && sudo apt-get install -y openssh-server lftp
+      - name: Build binary
+        run: cargo build --workspace
+      - name: Contract + E2E against real FTP/FTPS/SFTP servers
+        env:
+          MOFTP_TEST_SERVERS: "1"
+        run: tests/run_e2e.sh
+      - name: Differential test vs lftp
+        env:
+          MOFTP_DIFF_LFTP: "1"
+        run: tests/diff_vs_lftp.sh

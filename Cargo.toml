@@ -1,0 +1,67 @@
+[package]
+name = "moftp-integration"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+moftp-core = { path = "crates/moftp-core" }
+moftp-ftp = { path = "crates/moftp-ftp" }
+moftp-sftp = { path = "crates/moftp-sftp" }
+moftp-transfer = { path = "crates/moftp-transfer" }
+moftp = { path = "crates/moftp-cli" }
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[workspace]
+resolver = "2"
+default-members = ["crates/moftp-cli"]
+members = [
+    "crates/moftp-core",
+    "crates/moftp-ftp",
+    "crates/moftp-sftp",
+    "crates/moftp-transfer",
+    "crates/moftp-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["moftp contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+encoding_rs = "0.8"
+futures-util = "0.3"
+globset = "0.4"
+indicatif = "0.17"
+percent-encoding = "2"
+regex = "1"
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustyline = "19"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+serde_json = "1"
+shell-words = "1"
+suppaftp = { version = "13", default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+walkdir = "2"
+
+[profile.release]
+lto = "thin"
+strip = true

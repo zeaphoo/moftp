@@ -1,0 +1,24 @@
+[package]
+name = "moftp-ftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+moftp-core = { path = "../moftp-core" }
+regex.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pemfile = "2"
+suppaftp.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls-pemfile = "2"
+tokio-rustls.workspace = true

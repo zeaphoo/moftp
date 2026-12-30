@@ -1,0 +1,33 @@
+[package]
+name = "moftp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "moftp"
+path = "src/main.rs"
+
+[lib]
+name = "moftp"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+encoding_rs.workspace = true
+flate2 = "1"
+globset.workspace = true
+moftp-core = { path = "../moftp-core" }
+moftp-sftp = { path = "../moftp-sftp" }
+moftp-transfer = { path = "../moftp-transfer" }
+rustyline.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true

@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+
+# Local harness metadata (not part of the project)
+/.fodelta/
+
+# Transfer / test temporary files
+.moftp-tmp-*
+.moftp-part-*
+.lftp-pget-status*
+
+# Logs and profiler data
+*.log
+*.profraw
+
+# Local environment / credentials
+.env
+.env.*
+
+# Editor & OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
