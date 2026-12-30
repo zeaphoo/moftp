@@ -83,7 +83,7 @@
 5. **输出重定向与管道**：`>` / `|` 为 P2 延期，执行时返回退出码 2 并打印 `pipes and redirections are not supported yet (P2)`。
 6. **`-e` / `-E` 语义**：
    - `get/put/mget/mput/pget`：`-e` 删除目标侧已有文件（get 删本地、put 删远端），`-E` 成功后删除源文件；与 lftp 一致。
-   - `mirror`：moftp 使用 GNU/lftp 长选项 `--delete`、`--Remove-source-files`、`--Move`；lftp 的短写 `-e`（mirror 删除目标多余文件）请改用 `--delete`。
+   - `mirror`：同时支持短写 `-e` 与长选项 `--delete`（删除目标多余文件），以及 `--Remove-source-files`、`--Move`。
 7. **编码范围**：`ftp:charset` / `sftp:charset` / `file:charset` / `cmd:encoding` 使用 `encoding_rs` 支持 UTF-8、GBK、Shift_JIS、Big5、EUC-JP、ISO-8859-1 等 WHATWG 编码；非法字节序列 `lossy` 降级不崩溃。Linux `locale`/ICONV 专有名称（如 `GB18030` 之外的系统别名）不在 `encoding_rs` 覆盖范围内。
 8. **FTP LIST 非标准格式**：按 `Unknown` 降级，size/mtime 缺失时 mirror 按「无法判断→传输」处理。S2 混合 POSIX/DOS LIST 已通过降级契约测试。
 9. **符号链接事实与默认 `ls -a`**：pyftpdlib 的 MLSD 不发出 `type=OS.unix=slink:*`，因此 `ls -l` / `mirror` 将符号链接当作普通文件/目录展开（lftp 在其 Feat 中含 `perm=` 时显示 `l` 类型）。另外 lftp `ls -l` 默认显示 `.hidden`，moftp 默认隐藏点文件（需 `ls -la`）。差分报告的 `ls -l`/`du -ab` 归一化比对仅这部分信息性差异。
@@ -94,6 +94,7 @@
     - E6 中 `source -e "echo from-source"` 在 lftp 4.9.3 中会执行外部 `echo` 并把 stdout 当脚本再解释（导致 `未知命令 from-source`）；moftp 行为一致，故使用 `source -e "echo echo from-source"`。另 `bookmark add <url>` 默认剔除密码，需配合 `user <u>,<p>` 才能在有密码服务端 `open mysite`。
     - mirror 默认按 size 判定更新（与 lftp 一致），仅 `-n` 时用 mtime；因此 E4 上传覆盖用例中源文件 `stale.txt` 需与目标不同大小。
 13. **`pget` 状态文件**：`.lftp-pget-status` 是续传状态（SPEC §5.6/§7），中断后保留，成功合并后删除；`cleanup_temp_files` 仅清理 `.moftp-tmp-*` / `.moftp-part-*` / `.lftp-pget-status.tmp`。
+14. **`mirror` 部分选项降级**：`--ascii` 仅设置 `ignore_size`，未做 CRLF 转换；`-O`/`--target-directory`、`--file`、`--directory`、`--skip-noaccess`、`--overwrite`/`--no-overwrite`、`--use-cache` 仅解析接受、不改变行为；`source` 与 `target` 同为远端 URL 时（FXP 或本地中转）返回 `Unsupported`；`--on-change` 通过异步回调交给 CLI 执行（脚本 `--dry-run` 下零副作用），`--loop` 无延迟/重试退避。
 
 ---
 
