@@ -5,6 +5,7 @@
 /.fodelta/
 
 # Transfer / test temporary files
+marker.txt
 .moftp-tmp-*
 .moftp-part-*
 .lftp-pget-status*

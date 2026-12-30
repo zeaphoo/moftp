@@ -1,0 +1,23 @@
+[package]
+name = "moftp-integration"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[test]]
+name = "contract"
+path = "../../tests/contract.rs"
+
+[[test]]
+name = "e2e"
+path = "../../tests/e2e.rs"
+
+[dev-dependencies]
+moftp-core = { path = "../moftp-core" }
+moftp-ftp = { path = "../moftp-ftp" }
+moftp-sftp = { path = "../moftp-sftp" }
+moftp-transfer = { path = "../moftp-transfer" }
+moftp = { path = "../moftp-cli" }
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }

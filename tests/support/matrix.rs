@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+pub fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 pub fn matrix_root() -> PathBuf {
     std::env::var("MOFTP_TEST_ROOT")
         .map(PathBuf::from)
@@ -64,7 +68,7 @@ pub fn moftp_bin() -> PathBuf {
             return path;
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/moftp")
+    repo_root().join("target/debug/moftp")
 }
 
 #[derive(Debug, Clone)]
@@ -267,8 +271,8 @@ impl FaultProxy {
         let _ = std::fs::remove_file(&log);
         let upstream = port_of(env, "S1").expect("S1 port");
         let mut cmd = Command::new("python3");
-        // Resolve script from CARGO_MANIFEST_DIR to work regardless of cwd.
-        cmd.arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/servers/fault_proxy.py"));
+        // Resolve script from the repository root to work regardless of cwd.
+        cmd.arg(repo_root().join("tests/servers/fault_proxy.py"));
         cmd.arg("--listen")
             .arg(port.to_string())
             .arg("--upstream")
