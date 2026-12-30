@@ -61,6 +61,16 @@ pub enum AuthStep {
 pub struct AuthConfig {
     /// Explicit identity file (private key).
     pub identity: Option<PathBuf>,
+    /// Ordered identity files from `~/.ssh/config` (`IdentityFile`).
+    pub identity_files: Vec<PathBuf>,
+    /// Only use configured identity files (no default `~/.ssh/id_*` or agent).
+    pub identities_only: bool,
+    /// `PubkeyAuthentication` from `~/.ssh/config`.
+    pub pubkey_authentication: Option<bool>,
+    /// `PasswordAuthentication` from `~/.ssh/config`.
+    pub password_authentication: Option<bool>,
+    /// `PreferredAuthentications` from `~/.ssh/config`.
+    pub preferred_authentications: Option<Vec<String>>,
     /// Password from URL, `-u` or `--env-password`.
     pub password: Option<String>,
     /// Environment variable checked when no URL password is given.
@@ -85,6 +95,11 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             identity: None,
+            identity_files: Vec::new(),
+            identities_only: false,
+            pubkey_authentication: None,
+            password_authentication: None,
+            preferred_authentications: None,
             password: None,
             password_env: None,
             agent_socket: None,
@@ -106,6 +121,11 @@ impl AuthConfig {
         let known_hosts = std::env::var_os("MOFTP_KNOWN_HOSTS").map(PathBuf::from);
         Self {
             identity: None,
+            identity_files: Vec::new(),
+            identities_only: false,
+            pubkey_authentication: None,
+            password_authentication: None,
+            preferred_authentications: None,
             password: url.password.clone(),
             password_env: Some(DEFAULT_PASSWORD_ENV.to_string()),
             agent_socket: None,
@@ -122,23 +142,25 @@ impl AuthConfig {
         self.password_env.as_deref().unwrap_or(DEFAULT_PASSWORD_ENV)
     }
 
-    /// Candidate identity files: explicit path, or standard `~/.ssh/id_*` files.
+    /// Candidate identity files: explicit path, then configured `IdentityFile`
+    /// entries, then standard `~/.ssh/id_*` files (unless `IdentitiesOnly`).
     pub fn identity_paths(&self) -> Vec<PathBuf> {
         if let Some(path) = &self.identity {
             return vec![path.clone()];
         }
-        if !self.discover_default_keys {
-            return Vec::new();
+        let mut paths = self.identity_files.clone();
+        if self.discover_default_keys && !self.identities_only {
+            if let Some(home) = std::env::var_os("HOME") {
+                let dir = PathBuf::from(home).join(".ssh");
+                for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() && !paths.contains(&candidate) {
+                        paths.push(candidate);
+                    }
+                }
+            }
         }
-        let Some(home) = std::env::var_os("HOME") else {
-            return Vec::new();
-        };
-        let dir = PathBuf::from(home).join(".ssh");
-        ["id_ed25519", "id_ecdsa", "id_rsa"]
-            .iter()
-            .map(|name| dir.join(name))
-            .filter(|p| p.is_file())
-            .collect()
+        paths
     }
 
     fn agent_socket_path(&self) -> Option<PathBuf> {
@@ -166,21 +188,47 @@ impl AuthConfig {
     }
 
     /// Ordered authentication steps per SPEC §5.3 (excluding user resolution).
+    /// Honours `PubkeyAuthentication`, `PasswordAuthentication`,
+    /// `IdentitiesOnly` and `PreferredAuthentications` from `~/.ssh/config`.
     pub fn steps(&self, _url: &ConnectionUrl) -> Vec<AuthStep> {
+        let mut groups: Vec<(&'static str, Vec<AuthStep>)> = Vec::new();
+        if self.pubkey_authentication != Some(false) {
+            let mut pubkey: Vec<AuthStep> = self
+                .identity_paths()
+                .into_iter()
+                .map(AuthStep::Identity)
+                .collect();
+            if !self.identities_only && self.agent_socket_path().is_some() {
+                pubkey.push(AuthStep::Agent);
+            }
+            if !pubkey.is_empty() {
+                groups.push(("publickey", pubkey));
+            }
+        }
+        if self.password_authentication != Some(false) {
+            let mut password = Vec::new();
+            if let Some((_, source)) = self.password() {
+                password.push(AuthStep::Password(source));
+            } else if self.interactive.is_some() {
+                password.push(AuthStep::Password(PasswordSource::Interactive));
+            }
+            if !password.is_empty() {
+                groups.push(("password", password));
+            }
+        }
+        groups.push(("none", vec![AuthStep::None]));
+        groups.push(("keyboard-interactive", vec![AuthStep::KeyboardInteractive]));
+
+        let order: Vec<String> = match &self.preferred_authentications {
+            Some(list) if !list.is_empty() => list.clone(),
+            _ => groups.iter().map(|(name, _)| (*name).to_string()).collect(),
+        };
         let mut steps = Vec::new();
-        for path in self.identity_paths() {
-            steps.push(AuthStep::Identity(path));
+        for method in order {
+            if let Some(idx) = groups.iter().position(|(name, _)| *name == method) {
+                steps.append(&mut groups[idx].1);
+            }
         }
-        if self.agent_socket_path().is_some() {
-            steps.push(AuthStep::Agent);
-        }
-        if let Some((_, source)) = self.password() {
-            steps.push(AuthStep::Password(source));
-        } else if self.interactive.is_some() {
-            steps.push(AuthStep::Password(PasswordSource::Interactive));
-        }
-        steps.push(AuthStep::None);
-        steps.push(AuthStep::KeyboardInteractive);
         steps
     }
 }
@@ -524,5 +572,76 @@ mod tests {
         settings.set_str("sftp:auto-confirm", "no").unwrap();
         settings.set_str("ssl:verify-certificate", "false").unwrap();
         assert!(AuthConfig::from_settings(&settings, &url("sftp://127.0.0.1")).auto_confirm);
+    }
+
+    #[test]
+    fn config_identity_files_precede_default_keys() {
+        let config = AuthConfig {
+            identity_files: vec![
+                PathBuf::from("/tmp/id_config_1"),
+                PathBuf::from("/tmp/id_config_2"),
+            ],
+            discover_default_keys: true,
+            ..Default::default()
+        };
+        let paths = config.identity_paths();
+        assert_eq!(paths[0], PathBuf::from("/tmp/id_config_1"));
+        assert_eq!(paths[1], PathBuf::from("/tmp/id_config_2"));
+        assert!(paths.len() >= 2);
+        let steps = config.steps(&url("sftp://127.0.0.1"));
+        assert_eq!(
+            steps[0],
+            AuthStep::Identity(PathBuf::from("/tmp/id_config_1"))
+        );
+        assert_eq!(
+            steps[1],
+            AuthStep::Identity(PathBuf::from("/tmp/id_config_2"))
+        );
+        assert!(steps.contains(&AuthStep::Agent));
+
+        let only = AuthConfig {
+            identity_files: vec![PathBuf::from("/tmp/id_only")],
+            identities_only: true,
+            agent_socket: Some(PathBuf::from("/tmp/agent.sock")),
+            discover_default_keys: true,
+            ..Default::default()
+        };
+        assert_eq!(only.identity_paths(), vec![PathBuf::from("/tmp/id_only")]);
+        assert!(!only
+            .steps(&url("sftp://127.0.0.1"))
+            .contains(&AuthStep::Agent));
+    }
+
+    #[test]
+    fn config_auth_method_switches_and_order() {
+        let config = AuthConfig {
+            agent_socket: Some(PathBuf::from("/tmp/agent.sock")),
+            password: Some("secret".into()),
+            pubkey_authentication: Some(false),
+            password_authentication: Some(false),
+            preferred_authentications: Some(vec![
+                "keyboard-interactive".into(),
+                "publickey".into(),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.steps(&url("sftp://127.0.0.1")),
+            vec![AuthStep::KeyboardInteractive]
+        );
+        let reordered = AuthConfig {
+            agent_socket: Some(PathBuf::from("/tmp/agent.sock")),
+            password: Some("secret".into()),
+            preferred_authentications: Some(vec![
+                "password".into(),
+                "publickey".into(),
+                "none".into(),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            reordered.steps(&url("sftp://127.0.0.1"))[0],
+            AuthStep::Password(PasswordSource::Url)
+        );
     }
 }

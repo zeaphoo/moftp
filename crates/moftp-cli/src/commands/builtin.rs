@@ -639,14 +639,26 @@ impl Command for Exit {
             }
         }
         let policy = jobs.exit_policy();
+        // Fire `cmd:at-exit` / `cmd:at-background` / `cmd:at-exit-*` via the
+        // interpreter before tearing anything down (B1.1). Guards prevent
+        // hooks containing `exit` from recursing.
+        ctx.runtime.fire_exit_hooks(policy).await;
         match policy {
             ExitPolicy::Wait => {
-                if jobs.active_count() > 0 {
+                // B4.2: on non-kill exit, automatically start stopped queues
+                // and drain them before returning.
+                ctx.queue().start_all();
+                if jobs.active_count() > 0 || ctx.queue().has_pending() {
+                    let _ = ctx.queue().wait_idle(Duration::from_secs(30)).await;
                     let _ = jobs.wait(None).await;
                 }
             }
-            ExitPolicy::Background => {}
+            ExitPolicy::Background => {
+                // B4.1: do not wait and do not cancel; main's finalization
+                // detaches the remaining jobs and queues in this process.
+            }
             ExitPolicy::Kill => {
+                ctx.queue().cancel_all();
                 jobs.shutdown_with(ExitPolicy::Kill).await;
             }
         }

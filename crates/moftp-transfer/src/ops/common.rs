@@ -1,6 +1,8 @@
 //! Shared transfer kernel: cancellation, rate limiting, progress, temp files,
 //! integrity checks and retry backoff (T4.1 / T4.4).
 
+use std::any::Any;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,11 +14,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use moftp_core::error::{Error, Result};
-use moftp_core::fs::BoxReader;
+use moftp_core::fs::{BoxReader, FinishableRead, ReadAny};
 use moftp_core::path::basename;
 use moftp_core::rate::RateLimiter;
 use moftp_core::settings::{Settings, SharedSettings};
 use moftp_core::{DynFs, ProgressSink};
+use moftp_ftp::FtpReader;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -184,6 +187,18 @@ pub fn map_cancel_error(err: Error, cancel: &CancellationToken) -> Error {
     }
 }
 
+/// Finalize a reader that owns a protocol transfer stream (currently FTP).
+/// No-op for ordinary readers. Must only be called after a successful read to
+/// EOF; on cancellation or error the reader is dropped instead and the server's
+/// reply is drained by suppaftp on the next control command.
+pub async fn finish_reader(reader: &mut BoxReader) -> Result<()> {
+    let obj: &mut dyn ReadAny = reader.as_mut().get_mut();
+    if let Some(ftp) = (obj as &mut dyn Any).downcast_mut::<FtpReader>() {
+        return FinishableRead::finish(ftp).await;
+    }
+    Ok(())
+}
+
 /// Copy `reader` to `writer` with shared rate limiting, progress reporting,
 /// cancellation checks and an optional byte-progress hook.
 #[allow(clippy::too_many_arguments)]
@@ -283,7 +298,7 @@ async fn copy_loop<W: AsyncWrite + Unpin + Send>(
         if n == 0 {
             break;
         }
-        limiter.acquire(n).await;
+        limiter.try_acquire(n).await?;
         if cancel.is_cancelled() {
             return Err(Error::Aborted);
         }
@@ -310,6 +325,7 @@ async fn copy_loop<W: AsyncWrite + Unpin + Send>(
         return Err(Error::Aborted);
     }
     writer.flush().await.map_err(Error::Io)?;
+    finish_reader(&mut reader).await?;
     Ok(bytes)
 }
 
@@ -430,6 +446,7 @@ pub async fn sha256_reader(mut reader: BoxReader) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
+    finish_reader(&mut reader).await?;
     Ok(hex_digest(&hasher.finalize()))
 }
 
@@ -507,6 +524,232 @@ pub fn resolve_local_target(
 fn expand_local(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
     moftp_core::path::expand_tilde(&s)
+}
+
+/// Expand the `strftime`-subset placeholders used by `xfer:backup-suffix`
+/// (`%Y%m%d%H%M%S`, `%%`), ignoring unknown specifiers verbatim.
+pub fn expand_backup_suffix(suffix: &str) -> String {
+    let now = chrono::Local::now();
+    let mut out = String::with_capacity(suffix.len() + 16);
+    let mut chars = suffix.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('Y') => out.push_str(&now.format("%Y").to_string()),
+            Some('m') => out.push_str(&now.format("%m").to_string()),
+            Some('d') => out.push_str(&now.format("%d").to_string()),
+            Some('H') => out.push_str(&now.format("%H").to_string()),
+            Some('M') => out.push_str(&now.format("%M").to_string()),
+            Some('S') => out.push_str(&now.format("%S").to_string()),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// A pre-existing local or remote file that may be protected by
+/// `xfer:clobber`, `xfer:auto-rename` or `xfer:make-backup`.
+#[async_trait]
+pub trait OverwriteTarget: Clone + Send + Sync + 'static {
+    fn display(&self) -> String;
+    async fn exists(&self) -> Result<bool>;
+    async fn rename_to(&self, to: &Self) -> Result<()>;
+    async fn remove(&self) -> Result<()>;
+    fn with_suffix(&self, suffix: &str) -> Self;
+}
+
+/// Local filesystem target for downloads.
+#[derive(Clone, Debug)]
+pub struct LocalTarget(pub PathBuf);
+
+#[async_trait]
+impl OverwriteTarget for LocalTarget {
+    fn display(&self) -> String {
+        self.0.display().to_string()
+    }
+
+    async fn exists(&self) -> Result<bool> {
+        Ok(local_exists(&self.0).await)
+    }
+
+    async fn rename_to(&self, to: &Self) -> Result<()> {
+        tokio::fs::rename(&self.0, &to.0).await.map_err(Error::Io)
+    }
+
+    async fn remove(&self) -> Result<()> {
+        match tokio::fs::remove_file(&self.0).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    fn with_suffix(&self, suffix: &str) -> Self {
+        Self(PathBuf::from(format!("{}{suffix}", self.0.display())))
+    }
+}
+
+/// Remote filesystem target for uploads.
+#[derive(Clone)]
+pub struct RemoteTarget {
+    pub fs: DynFs,
+    pub path: String,
+}
+
+#[async_trait]
+impl OverwriteTarget for RemoteTarget {
+    fn display(&self) -> String {
+        self.path.clone()
+    }
+
+    async fn exists(&self) -> Result<bool> {
+        Ok(self.fs.stat(&self.path).await.is_ok())
+    }
+
+    async fn rename_to(&self, to: &Self) -> Result<()> {
+        self.fs.rename(&self.path, &to.path).await
+    }
+
+    async fn remove(&self) -> Result<()> {
+        match self.fs.remove(&self.path).await {
+            Ok(()) => Ok(()),
+            Err(Error::Path(_)) | Err(Error::Remote(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn with_suffix(&self, suffix: &str) -> Self {
+        Self {
+            fs: Arc::clone(&self.fs),
+            path: format!("{}{suffix}", self.path),
+        }
+    }
+}
+
+/// Result of preparing an existing target for overwrite (B1.2).
+///
+/// `target` is the path the transfer must write to (auto-renamed when
+/// `xfer:auto-rename=yes`); `backup` is the moved-aside original when
+/// `xfer:make-backup=yes`. Calling [`Self::on_failure`] restores the original.
+pub struct OverwritePlan<T: OverwriteTarget> {
+    pub target: T,
+    original: T,
+    backup: Option<T>,
+    keep_backup: bool,
+}
+
+impl<T: OverwriteTarget> fmt::Debug for OverwritePlan<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OverwritePlan")
+            .field("target", &self.target.display())
+            .field("original", &self.original.display())
+            .field(
+                "backup",
+                &self.backup.as_ref().map(OverwriteTarget::display),
+            )
+            .field("keep_backup", &self.keep_backup)
+            .finish()
+    }
+}
+
+impl<T: OverwriteTarget> OverwritePlan<T> {
+    /// Inspect `original` and apply `xfer:auto-rename` / `xfer:clobber` /
+    /// `xfer:make-backup` in lftp precedence order.
+    pub async fn prepare(original: T, settings: &Settings) -> Result<Self> {
+        let auto_rename = settings.bool("xfer:auto-rename");
+        let clobber = settings.bool("xfer:clobber");
+        let make_backup = settings.bool("xfer:make-backup");
+        let keep_backup = settings.bool("xfer:keep-backup");
+        if !original.exists().await? {
+            return Ok(Self {
+                target: original.clone(),
+                original,
+                backup: None,
+                keep_backup,
+            });
+        }
+        if auto_rename {
+            for n in 1..10_000 {
+                let candidate = original.with_suffix(&format!(".{n}"));
+                if !candidate.exists().await? {
+                    return Ok(Self {
+                        target: candidate,
+                        original,
+                        backup: None,
+                        keep_backup,
+                    });
+                }
+            }
+            return Err(Error::Path(format!(
+                "cannot auto-rename {}: no free suffix",
+                original.display()
+            )));
+        }
+        if !clobber {
+            return Err(Error::Path(format!(
+                "not overwriting existing target: {} (xfer:clobber=no)",
+                original.display()
+            )));
+        }
+        if make_backup {
+            let suffix = expand_backup_suffix(&settings.string("xfer:backup-suffix"));
+            let mut candidate = original.with_suffix(&suffix);
+            for n in 1..1_000 {
+                if !candidate.exists().await? {
+                    break;
+                }
+                candidate = original.with_suffix(&format!("{suffix}.{n}"));
+            }
+            if candidate.exists().await? {
+                return Err(Error::Path(format!(
+                    "cannot create backup for {}",
+                    original.display()
+                )));
+            }
+            original.rename_to(&candidate).await?;
+            return Ok(Self {
+                target: original.clone(),
+                original,
+                backup: Some(candidate),
+                keep_backup,
+            });
+        }
+        Ok(Self {
+            target: original.clone(),
+            original,
+            backup: None,
+            keep_backup,
+        })
+    }
+
+    /// Delete the moved-aside backup after a successful transfer when
+    /// `xfer:keep-backup=no`.
+    pub async fn on_success(self) -> Result<()> {
+        if let Some(backup) = self.backup {
+            if !self.keep_backup {
+                let _ = backup.remove().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a partial target and restore the backup after a failed transfer.
+    pub async fn on_failure(self) {
+        if let Some(backup) = self.backup {
+            let _ = self.target.remove().await;
+            if let Err(e) = backup.rename_to(&self.original).await {
+                tracing::warn!("failed to restore backup {}: {e}", backup.display());
+            }
+        }
+    }
 }
 
 /// Backoff policy derived from `net:max-retries` and
@@ -712,6 +955,79 @@ mod tests {
         .await;
         assert!(matches!(res, Err(Error::Aborted)));
         assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn overwrite_plan_clobber_rename_and_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data.txt");
+        std::fs::write(&target, b"OLD").unwrap();
+
+        let mut s = Settings::default();
+        assert!(s.bool("xfer:clobber"));
+        assert!(!s.bool("xfer:make-backup"));
+        assert!(!s.bool("xfer:auto-rename"));
+
+        // clobber=no rejects overwrite.
+        s.set_str("xfer:clobber", "no").unwrap();
+        let err = OverwritePlan::prepare(LocalTarget(target.clone()), &s)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("clobber=no"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+
+        // auto-rename picks .1 then .2 without touching the original.
+        s.set_str("xfer:auto-rename", "yes").unwrap();
+        let plan = OverwritePlan::prepare(LocalTarget(target.clone()), &s)
+            .await
+            .unwrap();
+        assert_eq!(plan.target.0, dir.path().join("data.txt.1"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+
+        // make-backup moves the original aside; on_failure restores it.
+        s.set_str("xfer:auto-rename", "no").unwrap();
+        s.set_str("xfer:clobber", "yes").unwrap();
+        s.set_str("xfer:make-backup", "yes").unwrap();
+        s.set_str("xfer:backup-suffix", ".bak").unwrap();
+        let plan = OverwritePlan::prepare(LocalTarget(target.clone()), &s)
+            .await
+            .unwrap();
+        assert_eq!(plan.target.0, target);
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("data.txt.bak")).unwrap(),
+            b"OLD"
+        );
+        plan.on_failure().await;
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+
+        // on_success keeps or deletes the backup according to xfer:keep-backup.
+        s.set_str("xfer:keep-backup", "yes").unwrap();
+        let plan = OverwritePlan::prepare(LocalTarget(target.clone()), &s)
+            .await
+            .unwrap();
+        std::fs::write(&target, b"NEW").unwrap();
+        plan.on_success().await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+        assert!(dir.path().join("data.txt.bak").exists());
+
+        s.set_str("xfer:keep-backup", "no").unwrap();
+        std::fs::remove_file(dir.path().join("data.txt.bak")).unwrap();
+        let plan = OverwritePlan::prepare(LocalTarget(target.clone()), &s)
+            .await
+            .unwrap();
+        std::fs::write(&target, b"NEW2").unwrap();
+        plan.on_success().await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW2");
+        assert!(!dir.path().join("data.txt.bak").exists());
+    }
+
+    #[test]
+    fn backup_suffix_expands_strftime_subset() {
+        let s = expand_backup_suffix("~%Y%m%d%H%M%S~%%~%Q~");
+        assert!(s.starts_with('~'));
+        assert!(s.contains("%~%Q~"));
+        assert_eq!(s.len(), "~20260101000000~%~%Q~".len());
     }
 
     #[tokio::test]

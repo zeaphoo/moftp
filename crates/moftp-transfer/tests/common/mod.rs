@@ -36,6 +36,7 @@ pub struct FaultState {
     pub read_offsets: Vec<(u64, Option<u64>)>,
     pub write_offsets: Vec<u64>,
     pub connections: usize,
+    pub list_calls: usize,
     pub fail_read_times: usize,
     pub fail_write_times: usize,
     /// Inject a retryable error for the first `fail_read_times` matching reads.
@@ -43,6 +44,10 @@ pub struct FaultState {
     /// Truncate the next `read_range` stream to this many bytes (simulates a
     /// mid-transfer data-channel disconnect with partial content).
     pub truncate_read_to: Option<u64>,
+    /// Paths (matched as substrings) where `list`/`stat` fail with 550.
+    pub noaccess_list_paths: Vec<String>,
+    /// Entry paths (matched as substrings) reported with no read permission.
+    pub noaccess_entries: Vec<String>,
 }
 
 impl FaultState {
@@ -86,7 +91,7 @@ pub struct RecordingFs {
 }
 
 impl RecordingFs {
-    fn new(inner: LocalFs, patch: CapsPatch, faults: Arc<Mutex<FaultState>>) -> Self {
+    pub fn new(inner: LocalFs, patch: CapsPatch, faults: Arc<Mutex<FaultState>>) -> Self {
         Self {
             inner,
             patch,
@@ -131,9 +136,45 @@ impl RemoteFs for RecordingFs {
         self.inner.cdup().await
     }
     async fn list(&self, path: Option<&str>) -> Result<Vec<Entry>> {
-        self.inner.list(path).await
+        {
+            let mut faults = self.faults.lock().unwrap();
+            faults.list_calls += 1;
+            if let Some(p) = path {
+                if faults
+                    .noaccess_list_paths
+                    .iter()
+                    .any(|denied| p.contains(denied.as_str()))
+                {
+                    return Err(Error::Remote(format!("550 Permission denied: {p}")));
+                }
+            }
+        }
+        let mut entries = self.inner.list(path).await?;
+        {
+            let faults = self.faults.lock().unwrap();
+            for entry in &mut entries {
+                if faults
+                    .noaccess_entries
+                    .iter()
+                    .any(|bad| entry.path.contains(bad.as_str()))
+                {
+                    entry.perms = Some(0o100000); // no read bits
+                }
+            }
+        }
+        Ok(entries)
     }
     async fn stat(&self, path: &str) -> Result<Entry> {
+        {
+            let faults = self.faults.lock().unwrap();
+            if faults
+                .noaccess_list_paths
+                .iter()
+                .any(|denied| path.contains(denied.as_str()))
+            {
+                return Err(Error::Remote(format!("550 Permission denied: {path}")));
+            }
+        }
         self.inner.stat(path).await
     }
     async fn mkdir(&self, path: &str, parents: bool) -> Result<()> {

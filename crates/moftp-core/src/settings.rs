@@ -478,6 +478,12 @@ const VARS: &[VarDef] = &[
         aliases: &[],
     },
     VarDef {
+        name: "ftp:use-site-idle",
+        kind: Kind::Bool,
+        default: "no",
+        aliases: &[],
+    },
+    VarDef {
         name: "ftp:sync-mode",
         kind: Kind::Bool,
         default: "yes",
@@ -742,7 +748,7 @@ const VARS: &[VarDef] = &[
     VarDef {
         name: "xfer:clobber",
         kind: Kind::Bool,
-        default: "no",
+        default: "yes",
         aliases: &[],
     },
     VarDef {
@@ -760,7 +766,7 @@ const VARS: &[VarDef] = &[
     VarDef {
         name: "xfer:make-backup",
         kind: Kind::Bool,
-        default: "yes",
+        default: "no",
         aliases: &[],
     },
     VarDef {

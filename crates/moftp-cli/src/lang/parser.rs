@@ -4,7 +4,8 @@
 //! ```ebnf
 //! script      := (line | newline)* ;
 //! line        := pipeline ( (';' | '&&' | '||' | '&') pipeline )* [ '&' ] ;
-//! pipeline    := group ( '|' group )* ;          (* P2 placeholder *)
+//! pipeline    := redirectable ( '|' redirectable )* ;
+//! redirectable := ( group | simple_cmd ) ( ('>' | '>>') word )? ;
 //! group       := '(' script ')' | simple_cmd ;
 //! simple_cmd  := word ( whitespace word )* ;
 //! ```
@@ -110,16 +111,48 @@ impl Parser {
     }
 
     fn parse_pipeline(&mut self) -> Result<Node, ParseError> {
-        let mut parts = vec![self.parse_primary()?];
+        let mut parts = vec![self.parse_redirectable()?];
         while self.peek().kind == TokenKind::Pipe {
             self.next();
-            parts.push(self.parse_primary()?);
+            parts.push(self.parse_redirectable()?);
         }
         if parts.len() == 1 {
             Ok(parts.pop().unwrap_or_else(|| Node::Seq(Vec::new())))
         } else {
             Ok(Node::Pipe(parts))
         }
+    }
+
+    /// Parse one pipeline element: a simple command or `( ... )` group,
+    /// optionally followed by `>` / `>>` and its target word.
+    fn parse_redirectable(&mut self) -> Result<Node, ParseError> {
+        let mut node = self.parse_primary()?;
+        match self.peek().kind {
+            TokenKind::Redirect('<') => {
+                let t = self.peek();
+                return Err(ParseError::new(
+                    "input redirection '<' is not supported",
+                    t.line,
+                    t.col,
+                ));
+            }
+            TokenKind::Redirect('>') | TokenKind::Append => {
+                let append = self.peek().kind == TokenKind::Append;
+                self.next();
+                let target = match &self.peek().kind {
+                    TokenKind::Word(w) => w.clone(),
+                    _ => return Err(self.unexpected("a redirection target")),
+                };
+                self.next();
+                node = Node::Redirect {
+                    inner: Box::new(node),
+                    target,
+                    append,
+                };
+            }
+            _ => {}
+        }
+        Ok(node)
     }
 
     fn parse_primary(&mut self) -> Result<Node, ParseError> {
@@ -288,9 +321,51 @@ mod tests {
     }
 
     #[test]
-    fn pipe_placeholder() {
+    fn pipe_ast() {
         let ast = parse("echo a | cat").unwrap();
         assert!(matches!(&ast.nodes[0], Node::Pipe(parts) if parts.len() == 2));
+    }
+
+    #[test]
+    fn multi_stage_pipe_and_group_operand() {
+        let ast = parse("(echo a; echo b) | grep a | wc -l").unwrap();
+        let Node::Pipe(parts) = &ast.nodes[0] else {
+            panic!("expected pipe");
+        };
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(parts[0], Node::Group(_)));
+    }
+
+    #[test]
+    fn redirection_ast() {
+        assert_eq!(
+            parse("echo hi > out.txt").unwrap(),
+            AstScript::new(vec![Node::Redirect {
+                inner: Box::new(simple(&["echo", "hi"])),
+                target: "out.txt".into(),
+                append: false,
+            }])
+        );
+        assert_eq!(
+            parse("echo hi >> 'a b.txt'").unwrap(),
+            AstScript::new(vec![Node::Redirect {
+                inner: Box::new(simple(&["echo", "hi"])),
+                target: "a b.txt".into(),
+                append: true,
+            }])
+        );
+    }
+
+    #[test]
+    fn redirection_on_group_and_in_pipe() {
+        let ast = parse("(echo a; cls) > out.txt | grep a").unwrap();
+        let Node::Pipe(parts) = &ast.nodes[0] else {
+            panic!("expected pipe");
+        };
+        assert!(matches!(
+            &parts[0],
+            Node::Redirect { inner, append: false, .. } if matches!(**inner, Node::Group(_))
+        ));
     }
 
     #[test]
@@ -337,10 +412,28 @@ mod tests {
     }
 
     #[test]
-    fn redirect_p2_error() {
-        let err = parse("echo hi > out.txt").unwrap_err();
-        assert_eq!((err.line, err.col), (1, 9));
-        assert!(err.message.contains("';'"));
+    fn unterminated_redirection_error() {
+        let err = parse("echo hi >").unwrap_err();
+        assert_eq!((err.line, err.col), (1, 10));
+        assert!(err.message.contains("redirection target"));
+
+        let err = parse("echo hi >> ; echo next").unwrap_err();
+        assert_eq!((err.line, err.col), (1, 12));
+        assert!(err.message.contains("redirection target"));
+
+        let err = parse("echo hi | > out.txt").unwrap_err();
+        assert_eq!((err.line, err.col), (1, 11));
+        assert!(err.message.contains("a command"));
+    }
+
+    #[test]
+    fn pipe_and_or_disambiguation() {
+        let ast = parse("echo a || echo b").unwrap();
+        assert!(matches!(ast.nodes[0], Node::Or(_, _)));
+        let ast = parse("echo a && echo b > out").unwrap();
+        assert!(matches!(ast.nodes[0], Node::And(_, _)));
+        let err = parse("echo a | | echo b").unwrap_err();
+        assert!(err.message.contains("a command"));
     }
 
     #[test]

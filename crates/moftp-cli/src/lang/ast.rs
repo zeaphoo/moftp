@@ -18,16 +18,25 @@ impl Script {
     }
 }
 
-/// Command syntax tree. `Pipe` is a placeholder for P2 (redirect/pipe).
+/// Command syntax tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
-    Simple { argv: Vec<String>, bg: bool },
+    Simple {
+        argv: Vec<String>,
+        bg: bool,
+    },
     Group(Box<Script>),
     Seq(Vec<Node>),
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
     Background(Box<Node>),
     Pipe(Vec<Node>),
+    /// Output redirection (`>` / `>>`) applied to a simple command or group.
+    Redirect {
+        inner: Box<Node>,
+        target: String,
+        append: bool,
+    },
 }
 
 impl Node {
@@ -52,10 +61,32 @@ impl Node {
             Node::Background(n) => format!("{} &", n.to_source()),
             Node::Pipe(parts) => parts
                 .iter()
-                .map(Node::to_source)
+                .map(primary_source)
                 .collect::<Vec<_>>()
                 .join(" | "),
+            Node::Redirect {
+                inner,
+                target,
+                append,
+            } => format!(
+                "{} {} {}",
+                primary_source(inner),
+                if *append { ">>" } else { ">" },
+                quote_word(target)
+            ),
         }
+    }
+}
+
+/// Render a node used as an operand of `|` or `>`, parenthesizing compound
+/// nodes so that re-parsing preserves precedence.
+fn primary_source(node: &Node) -> String {
+    match node {
+        Node::Seq(_) | Node::And(_, _) | Node::Or(_, _) | Node::Background(_) => {
+            format!("( {} )", node.to_source())
+        }
+        Node::Pipe(_) => format!("( {} )", node.to_source()),
+        other => other.to_source(),
     }
 }
 
@@ -141,6 +172,25 @@ mod tests {
                 panic!("expected simple command for {quoted}");
             };
             assert_eq!(argv, &vec![s.to_string()], "quoted={quoted}");
+        }
+    }
+
+    #[test]
+    fn redirect_and_pipe_roundtrip() {
+        for src in [
+            "echo hi > out.txt",
+            "echo hi >> 'file name.txt'",
+            "echo a | grep b > out.txt",
+            "( ls; cls ) > out.txt",
+            "echo hi > out.txt &; echo next",
+            "echo a && echo b > f || echo c",
+        ] {
+            let ast = crate::lang::parser::parse(src).unwrap();
+            assert_eq!(
+                crate::lang::parser::parse(&ast.to_source()).unwrap(),
+                ast,
+                "src={src}"
+            );
         }
     }
 

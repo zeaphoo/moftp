@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 use crate::ops::common::{
     elapsed_since, link_cancel, local_exists, local_size, map_cancel_error, resolve_local_target,
     resolve_remote, settings_read, short_read, transfer_file_mode, transfer_label, verify_sha256,
-    with_retry, AsciiMode, CancelReader, NoopHook, RetryPolicy, TempFile, TransferStats,
+    with_retry, AsciiMode, CancelReader, LocalTarget, NoopHook, OverwritePlan, RemoteTarget,
+    RetryPolicy, TempFile, TransferStats,
 };
 use crate::ops::{GetOpts, PgetOpts, PutOpts};
 use crate::session::SessionManager;
@@ -105,6 +106,21 @@ pub(crate) async fn get_direct(
         }
     }
 
+    // B1.2: protect existing local targets unless resuming or writing a region.
+    let protect = !opts.erase_target
+        && opts.source_region.is_none()
+        && opts.target_position.is_none()
+        && !(opts.continue_ && local_exists(&local).await);
+    let plan = if protect {
+        let settings = settings_read(&manager.settings()).clone();
+        Some(OverwritePlan::prepare(LocalTarget(local.clone()), &settings).await?)
+    } else {
+        None
+    };
+    let local = plan
+        .as_ref()
+        .map_or_else(|| local.clone(), |p| p.target.0.clone());
+
     let total_r = if session.fs.caps().size {
         Some(session.fs.size(&remote_path).await?)
     } else {
@@ -132,45 +148,54 @@ pub(crate) async fn get_direct(
         });
     }
 
-    let limiter = manager.rate_limiter();
+    let limiter = manager.session_rate_limiter();
     let progress = manager.progress();
     let label = transfer_label(&format!("get {}", local.display()));
     let caps = session.fs.caps();
 
-    let bytes = {
-        with_retry(&policy, &cancel, |attempt| {
-            let policy = policy.clone();
-            let session = Arc::clone(&session);
-            let cancel = cancel.clone();
-            let limiter = limiter.clone();
-            let progress = Arc::clone(&progress);
-            let local = local.clone();
-            let remote_path = remote_path.clone();
-            let label = label.clone();
-            let opts = opts.clone();
-            let caps = caps.clone();
-            async move {
-                get_attempt(
-                    &session,
-                    &remote_path,
-                    &local,
-                    &label,
-                    &opts,
-                    &caps,
-                    &policy,
-                    use_temp,
-                    verify,
-                    &limiter,
-                    &progress,
-                    &cancel,
-                    attempt,
-                )
-                .await
+    let bytes = match with_retry(&policy, &cancel, |attempt| {
+        let policy = policy.clone();
+        let session = Arc::clone(&session);
+        let cancel = cancel.clone();
+        let limiter = limiter.clone();
+        let progress = Arc::clone(&progress);
+        let local = local.clone();
+        let remote_path = remote_path.clone();
+        let label = label.clone();
+        let opts = opts.clone();
+        let caps = caps.clone();
+        async move {
+            get_attempt(
+                &session,
+                &remote_path,
+                &local,
+                &label,
+                &opts,
+                &caps,
+                &policy,
+                use_temp,
+                verify,
+                &limiter,
+                &progress,
+                &cancel,
+                attempt,
+            )
+            .await
+        }
+    })
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            if let Some(plan) = plan {
+                plan.on_failure().await;
             }
-        })
-        .await
-        .map_err(|e| map_cancel_error(e, &cancel))?
+            return Err(map_cancel_error(e, &cancel));
+        }
     };
+    if let Some(plan) = plan {
+        plan.on_success().await?;
+    }
 
     if opts.remove_source {
         session.fs.remove(&remote_path).await?;
@@ -215,20 +240,23 @@ async fn get_attempt(
         AsciiMode::Binary
     };
 
-    if let Some(r) = r {
-        if l == r && (exists || l > 0) {
-            tracing::info!("already downloaded: {remote} ({l} bytes)");
-            return Ok(0);
-        }
-        if l > r {
-            return Err(Error::Path(format!(
-                "local file is larger than remote: {remote} (local {l} > remote {r})"
-            )));
+    if !opts.overwrite_in_place {
+        if let Some(r) = r {
+            if l == r && (exists || l > 0) {
+                tracing::info!("already downloaded: {remote} ({l} bytes)");
+                return Ok(0);
+            }
+            if l > r {
+                return Err(Error::Path(format!(
+                    "local file is larger than remote: {remote} (local {l} > remote {r})"
+                )));
+            }
         }
     }
 
     // SPEC §5.4: `caps.rest_download` × `0 < L < R` -> resume from L.
-    if caps.rest_download && exists && r.is_some_and(|r| l > 0 && l < r) {
+    if !opts.overwrite_in_place && caps.rest_download && exists && r.is_some_and(|r| l > 0 && l < r)
+    {
         let len = r.unwrap() - l;
         if attempt > 0 {
             let _ = fs.reconnect().await;
@@ -267,7 +295,7 @@ async fn get_attempt(
     }
 
     // `caps.rest_download == false` with a partial local file.
-    if !caps.rest_download && exists && l > 0 {
+    if !opts.overwrite_in_place && !caps.rest_download && exists && l > 0 {
         if policy.max_retries > 0 {
             tracing::warn!(
                 "REST not supported for {remote}; restarting full download (net:max-retries > 0)"
@@ -342,6 +370,24 @@ async fn get_attempt(
     Ok(written)
 }
 
+/// Convert a byte-quota violation surfaced as `io::Error` by a backend copy
+/// loop back into a descriptive fatal `Error::Other`.
+fn map_byte_limit_error(e: Error) -> Error {
+    match &e {
+        Error::Io(io_err) => {
+            let msg = io_err.to_string();
+            if msg.contains("transfer byte limit exceeded")
+                || msg.contains("global transfer byte limit exceeded")
+            {
+                Error::Other(msg)
+            } else {
+                e
+            }
+        }
+        _ => e,
+    }
+}
+
 /// `--source-region` / `--target-position` direct region transfer (no atomic replace).
 #[allow(clippy::too_many_arguments)]
 async fn get_region(
@@ -389,7 +435,7 @@ async fn get_region(
         &mut file,
         &transfer_label(&format!("get {}", local.display())),
         limit,
-        &manager.rate_limiter(),
+        &manager.session_rate_limiter(),
         &manager.progress(),
         cancel,
         &NoopHook,
@@ -449,10 +495,14 @@ pub async fn put(
     };
 
     let caps = session.fs.caps();
-    let (verify, policy) = {
+    let (verify, policy, settings) = {
         let shared = manager.settings();
         let s = settings_read(&shared);
-        (s.bool("xfer:verify"), RetryPolicy::from_settings(&s))
+        (
+            s.bool("xfer:verify"),
+            RetryPolicy::from_settings(&s),
+            s.clone(),
+        )
     };
     if opts.erase_target {
         match session.fs.remove(&remote_path).await {
@@ -462,41 +512,73 @@ pub async fn put(
         }
     }
 
-    let limiter = manager.rate_limiter();
+    // B1.2: protect existing remote targets on full uploads (not resume/region).
+    let protect = !opts.erase_target
+        && !opts.continue_
+        && opts.source_region.is_none()
+        && opts.target_position.is_none();
+    let plan = if protect {
+        Some(
+            OverwritePlan::prepare(
+                RemoteTarget {
+                    fs: Arc::clone(&session.fs),
+                    path: remote_path.clone(),
+                },
+                &settings,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let remote_path = plan
+        .as_ref()
+        .map_or_else(|| remote_path.clone(), |p| p.target.path.clone());
+
+    let limiter = manager.session_rate_limiter();
     let progress = manager.progress();
     let label = transfer_label(&format!("put {}", local.display()));
-    let bytes = {
-        with_retry(&policy, &cancel, |attempt| {
-            let session = Arc::clone(&session);
-            let cancel = cancel.clone();
-            let limiter = limiter.clone();
-            let progress = Arc::clone(&progress);
-            let local = local.clone();
-            let remote_path = remote_path.clone();
-            let label = label.clone();
-            let opts = opts.clone();
-            let caps = caps.clone();
-            async move {
-                put_attempt(
-                    &session,
-                    &remote_path,
-                    &local,
-                    local_len,
-                    &label,
-                    &opts,
-                    &caps,
-                    verify,
-                    &limiter,
-                    &progress,
-                    &cancel,
-                    attempt,
-                )
-                .await
+    let bytes = match with_retry(&policy, &cancel, |attempt| {
+        let session = Arc::clone(&session);
+        let cancel = cancel.clone();
+        let limiter = limiter.clone();
+        let progress = Arc::clone(&progress);
+        let local = local.clone();
+        let remote_path = remote_path.clone();
+        let label = label.clone();
+        let opts = opts.clone();
+        let caps = caps.clone();
+        async move {
+            put_attempt(
+                &session,
+                &remote_path,
+                &local,
+                local_len,
+                &label,
+                &opts,
+                &caps,
+                verify,
+                &limiter,
+                &progress,
+                &cancel,
+                attempt,
+            )
+            .await
+        }
+    })
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            if let Some(plan) = plan {
+                plan.on_failure().await;
             }
-        })
-        .await
-        .map_err(|e| map_cancel_error(e, &cancel))?
+            return Err(map_cancel_error(e, &cancel));
+        }
     };
+    if let Some(plan) = plan {
+        plan.on_success().await?;
+    }
 
     if opts.remove_source {
         tokio::fs::remove_file(&local).await.map_err(Error::Io)?;
@@ -562,7 +644,7 @@ async fn put_attempt(
         let written = fs
             .write_from(remote, offset, Box::pin(reader))
             .await
-            .map_err(|e| map_cancel_error(e, cancel))?;
+            .map_err(|e| map_byte_limit_error(map_cancel_error(e, cancel)))?;
         if ascii == AsciiMode::Binary && written != read_len {
             return Err(short_read("upload"));
         }
@@ -605,7 +687,7 @@ async fn put_attempt(
             let written = fs
                 .write_from(remote, r, Box::pin(reader))
                 .await
-                .map_err(|e| map_cancel_error(e, cancel))?;
+                .map_err(|e| map_byte_limit_error(map_cancel_error(e, cancel)))?;
             if ascii == AsciiMode::Binary && written != len {
                 return Err(short_read("upload"));
             }
@@ -689,7 +771,7 @@ async fn put_full(
     let written = fs
         .write_from(remote, 0, Box::pin(reader))
         .await
-        .map_err(|e| map_cancel_error(e, cancel))?;
+        .map_err(|e| map_byte_limit_error(map_cancel_error(e, cancel)))?;
     drop(ascii_temp);
     if ascii == AsciiMode::Binary && written != expected_len {
         return Err(short_read("upload"));

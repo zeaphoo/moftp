@@ -62,6 +62,12 @@ impl TransferPlan {
     }
 }
 
+/// True when `rel` is allowed by `--file` / `--directory` selections.
+fn selection_included(opts: &MirrorOpts, rel: &str, is_dir: bool) -> bool {
+    opts.selection_rules.is_empty()
+        || apply_filters(&opts.selection_rules, rel, is_dir) == FilterMatch::Include
+}
+
 fn depth(rel: &str) -> usize {
     if rel.is_empty() {
         0
@@ -137,7 +143,9 @@ pub fn build_plan(
     let mut kept: Vec<(String, &Entry)> = Vec::new();
     for (rel, entry) in ordered {
         let is_dir = entry.kind == EntryKind::Dir;
-        if apply_filters(&opts.filters, &rel, is_dir) == FilterMatch::Exclude {
+        if apply_filters(&opts.filters, &rel, is_dir) == FilterMatch::Exclude
+            || !selection_included(opts, &rel, is_dir)
+        {
             plan.skipped += 1;
             continue;
         }
@@ -240,6 +248,13 @@ pub fn build_plan(
             let s_excluded =
                 s_entry.is_some_and(|e| is_excluded(&opts.filters, rel, e.kind == EntryKind::Dir));
             let t_excluded = is_excluded(&opts.filters, rel, t_is_dir);
+            if !selection_included(opts, rel, t_is_dir) {
+                kept.insert(rel.clone());
+                for parent in ancestors(rel) {
+                    kept.insert(parent);
+                }
+                continue;
+            }
             if !opts.delete_excluded && (s_excluded || t_excluded) {
                 kept.insert(rel.clone());
                 for parent in ancestors(rel) {
@@ -264,6 +279,7 @@ pub fn build_plan(
             if entry.kind == EntryKind::Dir
                 && target.get(rel).is_some_and(|t| t.kind == EntryKind::Dir)
                 && apply_filters(&opts.filters, rel, true) != FilterMatch::Exclude
+                && selection_included(opts, rel, true)
             {
                 kept.insert(rel.clone());
                 for parent in ancestors(rel) {

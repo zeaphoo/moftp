@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::io::{self, Write};
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -19,11 +20,12 @@ use moftp_core::progress::{with_output_lock, SilentProgress};
 use moftp_core::rate::RateLimiter;
 use moftp_core::settings::{Settings, SharedSettings};
 use moftp_core::types::Entry;
-use moftp_transfer::jobs::JobManager;
+use moftp_transfer::jobs::{ExitPolicy, JobManager};
 use moftp_transfer::queue::QueueManager;
 use moftp_transfer::scheduler::Scheduler;
 use moftp_transfer::session::SessionManager;
 use moftp_transfer::CancellationToken;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::complete::CompletionCache;
 use crate::progress::DynamicProgress;
@@ -41,6 +43,159 @@ pub const MAX_ALIAS_DEPTH: usize = 16;
 
 /// Shared byte buffer returned by [`OutputHandle::buffered`].
 pub type ByteBuffer = Arc<Mutex<Vec<u8>>>;
+
+/// Maximum bytes of pipeline output kept in memory before spilling to a
+/// temporary file, so large outputs cannot exhaust memory (A3).
+const PIPE_MEMORY_LIMIT: usize = 1024 * 1024;
+
+static PIPE_FILE_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// A spilled pipeline buffer, removed when dropped.
+struct SpillFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Pipeline stage output: memory up to [`PIPE_MEMORY_LIMIT`], then a temp file.
+enum PipeData {
+    Memory(Vec<u8>),
+    File(SpillFile),
+}
+
+impl Default for PipeData {
+    fn default() -> Self {
+        Self::Memory(Vec::new())
+    }
+}
+
+impl PipeData {
+    fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            PipeData::Memory(vec) => {
+                if vec.len().saturating_add(data.len()) <= PIPE_MEMORY_LIMIT {
+                    vec.extend_from_slice(data);
+                    return Ok(());
+                }
+                let path = std::env::temp_dir().join(format!(
+                    ".moftp-pipe-{}-{}.tmp",
+                    std::process::id(),
+                    PIPE_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(vec)?;
+                file.write_all(data)?;
+                vec.clear();
+                *self = PipeData::File(SpillFile { path, file });
+                Ok(())
+            }
+            PipeData::File(spill) => spill.file.write_all(data),
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, PipeData::Memory(Vec::new()))
+    }
+
+    fn read_all(self) -> io::Result<Vec<u8>> {
+        match self {
+            PipeData::Memory(vec) => Ok(vec),
+            PipeData::File(mut spill) => {
+                spill.file.flush()?;
+                let mut out = Vec::new();
+                std::fs::File::open(&spill.path)?.read_to_end(&mut out)?;
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Bytes captured from the left-hand side of a pipeline and offered as stdin
+/// to the next stage (built-in commands via [`Runtime::pipe_stdin`], external
+/// commands via `/bin/sh -c`). Spills to a temporary file for large outputs.
+#[derive(Clone, Default)]
+pub struct PipeStdin {
+    inner: Arc<Mutex<PipeData>>,
+}
+
+impl fmt::Debug for PipeStdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipeStdin").finish_non_exhaustive()
+    }
+}
+
+impl PipeStdin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append captured stdout bytes to the pipe buffer.
+    pub fn write_bytes(&self, data: &[u8]) -> io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_bytes(data)
+    }
+
+    /// Consume and return all buffered bytes (used by built-in commands).
+    pub fn read_all(&self) -> io::Result<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .read_all()
+    }
+
+    /// Stream buffered bytes into an external command's stdin. A consumer that
+    /// exits early (e.g. `head`) causes `BrokenPipe`, which is not an error.
+    pub async fn feed_to<W: AsyncWrite + Unpin>(&self, mut writer: W) -> io::Result<()> {
+        let data = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match data {
+            PipeData::Memory(bytes) => {
+                if let Err(e) = writer.write_all(&bytes).await {
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+            }
+            PipeData::File(spill) => {
+                let mut file = tokio::fs::File::open(&spill.path).await?;
+                if let Err(e) = tokio::io::copy(&mut file, &mut writer).await {
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+                drop(spill);
+            }
+        }
+        let _ = writer.shutdown().await;
+        Ok(())
+    }
+}
+
+/// Adapter that lets a [`PipeStdin`] act as an [`OutputHandle`] writer.
+pub(crate) struct PipeStdinWriter {
+    pub(crate) pipe: PipeStdin,
+}
+
+impl Write for PipeStdinWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pipe.write_bytes(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Shared cloneable output writer (stdout or stderr).
 #[derive(Clone)]
@@ -60,6 +215,15 @@ impl OutputHandle {
     pub fn stderr() -> Self {
         Self {
             writer: Arc::new(Mutex::new(Box::new(io::stderr()))),
+            buffered: false,
+        }
+    }
+
+    /// Create an output handle backed by an arbitrary writer (e.g. a file for
+    /// `>` / `>>` redirection or a [`PipeStdinWriter`] for `|`).
+    pub fn from_writer(writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            writer: Arc::new(Mutex::new(writer)),
             buffered: false,
         }
     }
@@ -331,6 +495,12 @@ pub struct RuntimeState {
     /// True while the interactive REPL owns stdin (even if `cmd:interactive`
     /// is toggled off with `set`).
     pub repl_mode: AtomicBool,
+    /// Stdin supplied by the enclosing pipeline to built-in commands.
+    pub pipe_stdin: Mutex<Option<PipeStdin>>,
+    /// Recursion guard for `cmd:at-*` hook execution (shared by child runtimes).
+    pub hook_active: Arc<AtomicBool>,
+    /// Exit hooks that must fire at most once per process (shared by child runtimes).
+    pub fired_hooks: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Handle to all shared subsystems available to commands and the interpreter.
@@ -370,6 +540,9 @@ impl Runtime {
                 completion_cache: Mutex::new(CompletionCache::default()),
                 progress: RwLock::new(Arc::new(DynamicProgress::new(false))),
                 repl_mode: AtomicBool::new(false),
+                pipe_stdin: Mutex::new(None),
+                hook_active: Arc::new(AtomicBool::new(false)),
+                fired_hooks: Arc::new(Mutex::new(HashSet::new())),
             }),
         }
     }
@@ -389,7 +562,9 @@ impl Runtime {
         ));
         let scheduler = Arc::new(Scheduler::new(jobs.as_ref().clone()));
         let (output, _, _) = Output::buffered();
-        Self::new(sessions, jobs, queue, scheduler, output, false)
+        let rt = Self::new(sessions, jobs, queue, scheduler, output, false);
+        rt.wire_hooks();
+        rt
     }
 
     /// Create a child runtime for `( ... )` / background execution. Shares
@@ -401,7 +576,7 @@ impl Runtime {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let child = Self::new(
+        let mut child = Self::new(
             Arc::clone(&self.inner.sessions),
             Arc::clone(&self.inner.jobs),
             Arc::clone(&self.inner.queue),
@@ -444,6 +619,45 @@ impl Runtime {
             .inner
             .repl_mode
             .store(self.repl_mode(), Ordering::Relaxed);
+        if let Some(state) = Arc::get_mut(&mut child.inner) {
+            state.hook_active = Arc::clone(&self.inner.hook_active);
+            state.fired_hooks = Arc::clone(&self.inner.fired_hooks);
+        }
+        child.set_pipe_stdin(self.pipe_stdin());
+        child
+    }
+
+    /// Create a child runtime with `stdout` replaced (used by `>` / `>>` and
+    /// by the left-hand side of a pipeline). `child()` inherits this handle.
+    pub fn with_stdout(&self, stdout: OutputHandle) -> Self {
+        let mut child = self.child();
+        if let Some(state) = Arc::get_mut(&mut child.inner) {
+            state.output.stdout = stdout;
+        }
+        child
+    }
+
+    /// Stdin supplied by a pipeline to built-in commands, if any.
+    pub fn pipe_stdin(&self) -> Option<PipeStdin> {
+        self.inner
+            .pipe_stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_pipe_stdin(&self, stdin: Option<PipeStdin>) {
+        *self
+            .inner
+            .pipe_stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = stdin;
+    }
+
+    /// Create a child runtime with the given pipeline stdin context.
+    pub fn with_pipe_stdin(&self, stdin: Option<PipeStdin>) -> Self {
+        let child = self.child();
+        child.set_pipe_stdin(stdin);
         child
     }
 
@@ -608,6 +822,91 @@ impl Runtime {
         self.inner.jobs.cancel_token()
     }
 
+    /// Wire `JobManager` / `QueueManager` completion callbacks to the
+    /// `cmd:at-finish` and `cmd:at-queue-finish` hooks (B1.1).
+    pub fn wire_hooks(&self) {
+        let rt = self.clone();
+        self.jobs().set_on_jobs_done(Some(Arc::new(move || {
+            let rt = rt.clone();
+            tokio::spawn(async move {
+                rt.fire_event_hook("cmd:at-finish").await;
+            });
+        })));
+        let rt = self.clone();
+        self.queue().set_on_queue_finish(Some(Arc::new(move || {
+            let rt = rt.clone();
+            tokio::spawn(async move {
+                rt.fire_event_hook("cmd:at-queue-finish").await;
+            });
+        })));
+    }
+
+    /// Execute a configured `cmd:at-*` hook via the shell interpreter.
+    /// Re-entry is suppressed so hooks containing `exit` cannot recurse.
+    pub async fn run_hook(&self, key: &str) -> i32 {
+        let cmd = self
+            .settings()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .string(key);
+        if cmd.trim().is_empty() {
+            return 0;
+        }
+        if self.inner.hook_active.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        // Run on a fresh child runtime so hooks still execute after `exit`
+        // has set the root exit flag; recursion is blocked by `hook_active`.
+        let child = self.child();
+        let code = child.run_script(&cmd).await.code;
+        self.inner.hook_active.store(false, Ordering::SeqCst);
+        code
+    }
+
+    /// Like [`Self::run_hook`], but fires at most once per process (exit hooks).
+    pub async fn run_hook_once(&self, key: &str) -> i32 {
+        {
+            let mut fired = self
+                .inner
+                .fired_hooks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !fired.insert(key.to_string()) {
+                return 0;
+            }
+        }
+        self.run_hook(key).await
+    }
+
+    /// Fire a job/queue completion hook; a non-zero hook exit code becomes the
+    /// runtime's last exit code.
+    pub async fn fire_event_hook(&self, key: &str) {
+        let code = self.run_hook(key).await;
+        if code != 0 {
+            self.set_last_exit_code(code);
+        }
+    }
+
+    /// Fire the `cmd:at-*` hooks appropriate for a shell exit of `policy`.
+    pub async fn fire_exit_hooks(&self, policy: ExitPolicy) {
+        match policy {
+            ExitPolicy::Background => {
+                self.run_hook_once("cmd:at-background").await;
+                self.run_hook_once("cmd:at-exit").await;
+                self.run_hook_once("cmd:at-exit-bg").await;
+            }
+            ExitPolicy::Wait | ExitPolicy::Kill => {
+                self.run_hook_once("cmd:at-exit").await;
+                self.run_hook_once("cmd:at-exit-fg").await;
+            }
+        }
+    }
+
+    /// Fire `cmd:at-terminate` once when the process actually terminates.
+    pub async fn fire_terminate_hook(&self) {
+        self.run_hook_once("cmd:at-terminate").await;
+    }
+
     /// Synchronize rate limiter, connection limit, debug level, file
     /// logging, `cmd:interactive` and progress rendering after `set` / `unset`
     /// (T9.5, T11.1, T11.3).
@@ -727,6 +1026,9 @@ impl CommandCtx {
     }
     pub fn output(&self) -> Output {
         self.runtime.output()
+    }
+    pub fn pipe_stdin(&self) -> Option<PipeStdin> {
+        self.runtime.pipe_stdin()
     }
     pub fn last_exit_code(&self) -> i32 {
         self.runtime.last_exit_code()

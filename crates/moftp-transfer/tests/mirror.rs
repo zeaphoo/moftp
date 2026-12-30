@@ -1152,3 +1152,599 @@ async fn mirror_result_counts_and_plan_snapshot() {
     let present: BTreeSet<_> = snapshot(f.local.path()).into_keys().collect();
     assert!(present.contains("one.txt") && present.contains("sub/two.txt"));
 }
+
+// ---------------------------------------------------------------------------
+// A4: option wiring, selections, skip-noaccess, overwrite, ascii, remote relay
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a4_parse_new_options_and_short_flags() {
+    let (s, t, o) = parse_mirror_args(&args(&[
+        "-O",
+        "out",
+        "src",
+        "ignored_target",
+        "--skip-noaccess",
+        "--overwrite",
+        "--ascii",
+        "--use-cache",
+        "-f",
+        "*.txt",
+        "-F",
+        "sub*",
+        "--file=a.dat",
+        "--directory=dir1",
+    ]))
+    .unwrap();
+    assert_eq!(s.as_deref(), Some("src"));
+    assert_eq!(t.as_deref(), Some("ignored_target"));
+    assert_eq!(o.target_directory.as_deref(), Some("out"));
+    assert!(o.skip_noaccess && o.use_cache && o.ascii && o.ignore_size);
+    assert_eq!(o.overwrite, Some(true));
+    assert_eq!(
+        o.selections,
+        vec![
+            moftp_transfer::ops::mirror::FileSelection {
+                is_dir: false,
+                pattern: "*.txt".into(),
+            },
+            moftp_transfer::ops::mirror::FileSelection {
+                is_dir: true,
+                pattern: "sub*".into(),
+            },
+            moftp_transfer::ops::mirror::FileSelection {
+                is_dir: false,
+                pattern: "a.dat".into(),
+            },
+            moftp_transfer::ops::mirror::FileSelection {
+                is_dir: true,
+                pattern: "dir1".into(),
+            },
+        ]
+    );
+
+    let (_, _, o) = parse_mirror_args(&args(&[
+        "--target-directory=/tmp/dst",
+        "--no-overwrite",
+        "--skip-noaccess",
+    ]))
+    .unwrap();
+    assert_eq!(o.target_directory.as_deref(), Some("/tmp/dst"));
+    assert_eq!(o.overwrite, Some(false));
+    assert!(o.skip_noaccess);
+    assert!(parse_mirror_args(&args(&["--ascii", "-c"])).is_err());
+}
+
+#[tokio::test]
+async fn a4_target_directory_relative_url_and_priority() {
+    let f = Fixture::new(CapsPatch::default()).await;
+    write_file(f.remote.path(), "a.txt", b"A");
+    let source_url = format!("file://{}", f.remote.path().display());
+
+    // Relative -O resolves against the opposite (local) cwd and overrides the
+    // positional target.
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            Some(&source_url),
+            Some("/ignored/target"),
+            MirrorOpts {
+                target_directory: Some("out_rel".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(
+        std::fs::read(f.local.path().join("out_rel/a.txt")).unwrap(),
+        b"A"
+    );
+    assert!(!f.local.path().join("ignored").exists());
+
+    // -O accepting a file:// URL.
+    let url_target = f.local.path().join("out_url");
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            Some(&source_url),
+            None,
+            MirrorOpts {
+                target_directory: Some(format!("file://{}", url_target.display())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(std::fs::read(url_target.join("a.txt")).unwrap(), b"A");
+}
+
+#[tokio::test]
+async fn a4_file_and_directory_selections_glob_and_base_consistency() {
+    let f = Fixture::new(CapsPatch::default()).await;
+    for name in [
+        "root.txt",
+        "sub1/a.txt",
+        "sub1/b.log",
+        "sub2/c.txt",
+        "sub2/deep/d.txt",
+        "sub3/e.txt",
+    ] {
+        write_file(f.remote.path(), name, name.as_bytes());
+    }
+    let selections = vec![
+        moftp_transfer::ops::mirror::FileSelection {
+            is_dir: false,
+            pattern: "root.txt".into(),
+        },
+        moftp_transfer::ops::mirror::FileSelection {
+            is_dir: false,
+            pattern: "sub*/*.txt".into(),
+        },
+        moftp_transfer::ops::mirror::FileSelection {
+            is_dir: true,
+            pattern: "sub2".into(),
+        },
+    ];
+
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                target_directory: Some("selected".into()),
+                selections: selections.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    let got = snapshot(&f.local.path().join("selected"));
+    assert_eq!(
+        got.keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            "root.txt",
+            "sub1",
+            "sub1/a.txt",
+            "sub2",
+            "sub2/c.txt",
+            "sub2/deep",
+            "sub2/deep/d.txt",
+            "sub3",
+            "sub3/e.txt",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    );
+    assert_eq!(
+        std::fs::read(f.local.path().join("selected/sub2/deep/d.txt")).unwrap(),
+        b"sub2/deep/d.txt"
+    );
+
+    // Dry-run emits an equivalent plan without touching disk.
+    let dry = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                target_directory: Some("selected_dry".into()),
+                selections: selections.clone(),
+                dry_run: true,
+                script: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let text = dry.script.unwrap();
+    assert_eq!(text.lines().filter(|l| l.starts_with("get ")).count(), 5);
+    assert!(!f.local.path().join("selected_dry").exists());
+
+    // Mismatched base directories are rejected like lftp.
+    let err = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                selections: vec![
+                    moftp_transfer::ops::mirror::FileSelection {
+                        is_dir: false,
+                        pattern: "root.txt".into(),
+                    },
+                    moftp_transfer::ops::mirror::FileSelection {
+                        is_dir: false,
+                        pattern: "sub2/c.txt".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("same base directory"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a4_skip_noaccess_avoids_errors_and_skips_unreadable_entries() {
+    let f = Fixture::new(CapsPatch::default()).await;
+    write_file(f.remote.path(), "ok.txt", b"OK");
+    write_file(f.remote.path(), "secret.txt", b"SECRET");
+    write_file(f.remote.path(), "locked_dir/inside.txt", b"LOCKED");
+    {
+        let mut faults = f.faults();
+        faults.noaccess_entries.push("secret.txt".into());
+        faults.noaccess_list_paths.push("locked_dir".into());
+    }
+
+    // Without --skip-noaccess the denied listing is an error.
+    let plain = f
+        .ops
+        .mirror_ops()
+        .mirror(None, None, MirrorOpts::default())
+        .await
+        .unwrap();
+    assert!(!plain.errors.is_empty());
+    // Use a clean target for the --skip-noaccess pass (the plain pass wrote a
+    // chmod-000 copy of secret.txt locally).
+    let f = Fixture::new(CapsPatch::default()).await;
+    write_file(f.remote.path(), "ok.txt", b"OK");
+    write_file(f.remote.path(), "secret.txt", b"SECRET");
+    write_file(f.remote.path(), "locked_dir/inside.txt", b"LOCKED");
+    {
+        let mut faults = f.faults();
+        faults.noaccess_entries.push("secret.txt".into());
+        faults.noaccess_list_paths.push("locked_dir".into());
+    }
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                skip_noaccess: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    let snap = snapshot(f.local.path());
+    assert_eq!(snap.get("ok.txt").map(String::as_str), Some("F:2"));
+    assert!(!snap.contains_key("secret.txt"));
+    assert!(!snap.contains_key("locked_dir"));
+}
+
+#[tokio::test]
+async fn a4_overwrite_and_no_overwrite_modes() {
+    let f = Fixture::new(CapsPatch::default()).await;
+    write_file(f.remote.path(), "a.txt", b"NEW");
+    write_file(f.local.path(), "a.txt", b"OLD-LONGER-CONTENT");
+
+    // Default / --no-overwrite erases the target before recreating it.
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                overwrite: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(f.read_local("a.txt"), b"NEW");
+
+    // --overwrite replaces the file in place (temp-file commit), even when the
+    // existing target is larger than the new content.
+    write_file(f.local.path(), "a.txt", b"OLD-LONGER-CONTENT");
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(f.read_local("a.txt"), b"NEW");
+    assert_no_temp_files(f.local.path());
+
+    // Reverse upload with --overwrite too.
+    write_file(f.local.path(), "b.txt", b"NEW");
+    write_file(f.remote.path(), "b.txt", b"OLD-LONGER-CONTENT");
+    set_mtime(&f.remote_file("b.txt"), 1_700_000_000);
+    let dry = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                reverse: true,
+                overwrite: Some(true),
+                dry_run: true,
+                script: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(dry
+        .script
+        .unwrap()
+        .lines()
+        .any(|l| l.starts_with("put ") && !l.contains(" -e")));
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                reverse: true,
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(f.read_remote("b.txt"), b"NEW");
+    assert_no_temp_files(f.remote.path());
+}
+
+#[tokio::test]
+async fn a4_ascii_transfers_crlf_and_rejects_continue() {
+    let f = Fixture::new(CapsPatch::default()).await;
+    write_file(f.remote.path(), "down.txt", b"one\r\ntwo\r\n");
+    write_file(f.local.path(), "up.txt", b"three\nfour\n");
+
+    let dry = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                ascii: true,
+                ignore_size: true,
+                dry_run: true,
+                script: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(dry.script.unwrap().contains("get -e -a "));
+
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                ascii: true,
+                ignore_size: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(f.read_local("down.txt"), b"one\ntwo\n");
+
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                reverse: true,
+                ascii: true,
+                ignore_size: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(f.read_remote("up.txt"), b"three\r\nfour\r\n");
+}
+
+#[tokio::test]
+async fn a4_two_remote_urls_mirror_via_local_relay_and_cleanup() {
+    use moftp_transfer::FsFactory;
+
+    let f = Fixture::new(CapsPatch::default()).await;
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    write_file(src_dir.path(), "a.txt", b"alpha");
+    write_file(src_dir.path(), "sub/b.txt", &common::data(32 * 1024));
+    write_file(src_dir.path(), "sub/empty", b"");
+
+    // The Fixture factory maps any URL path onto a LocalFs tree while keeping
+    // the URL protocol (ftp:// / sftp://), so both sides are non-local remote
+    // sessions without needing real servers.
+    let factory: FsFactory = Arc::new(|url, _| {
+        Box::pin(async move {
+            Ok(Arc::new(common::RecordingFs::new(
+                moftp_core::local::LocalFs::new(url),
+                CapsPatch::default(),
+                Arc::new(Mutex::new(common::FaultState::default())),
+            )) as moftp_core::DynFs)
+        })
+    });
+    f.manager.set_fs_factory(factory);
+
+    let src_str = format!("ftp://localhost{}", src_dir.path().display());
+    let dst_str = format!("sftp://localhost{}", dst_dir.path().display());
+    let temp_root = std::env::temp_dir();
+    let relay_before: Vec<_> = std::fs::read_dir(&temp_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("moftp-mirror-"))
+        .collect();
+
+    // Dry-run renders two command sequences (remote -> relay -> remote) with
+    // no filesystem side effects.
+    let dry = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            Some(&src_str),
+            Some(&dst_str),
+            MirrorOpts {
+                dry_run: true,
+                script: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let script = dry.script.unwrap();
+    // Two command sequences: remote -> local relay (`get`), relay -> remote
+    // (`put`), with no actual file transfer.
+    assert!(script
+        .lines()
+        .any(|l| l == "mkdir -p file:/tmp/moftp-mirror-relay"));
+    assert!(script
+        .lines()
+        .any(|l| { l.starts_with("mkdir -p sftp://localhost") && l.ends_with("/sub") }));
+    assert_eq!(script.lines().filter(|l| l.starts_with("get ")).count(), 3);
+    assert_eq!(script.lines().filter(|l| l.starts_with("put ")).count(), 3);
+    assert!(!dst_dir.path().join("a.txt").exists());
+
+    let res = f
+        .ops
+        .mirror_ops()
+        .mirror(Some(&src_str), Some(&dst_str), MirrorOpts::default())
+        .await
+        .unwrap();
+    assert!(res.success(), "errors: {:?}", res.errors);
+    assert_eq!(snapshot(src_dir.path()), snapshot(dst_dir.path()));
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("a.txt")).unwrap(),
+        b"alpha"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("sub/b.txt")).unwrap(),
+        common::data(32 * 1024)
+    );
+
+    let relay_after: Vec<_> = std::fs::read_dir(&temp_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("moftp-mirror-"))
+        .collect();
+    assert_eq!(
+        relay_before, relay_after,
+        "relay temp dir must be cleaned up"
+    );
+
+    // Cancellation cleans up the relay temp dir as well.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let aborted = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            Some(&src_str),
+            Some(&dst_str),
+            MirrorOpts {
+                cancel,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(aborted, Err(moftp_core::error::Error::Aborted)));
+    let relay_after_cancel: Vec<_> = std::fs::read_dir(&temp_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("moftp-mirror-"))
+        .collect();
+    assert_eq!(relay_before, relay_after_cancel);
+}
+
+#[tokio::test]
+async fn a4_use_cache_reduces_directory_listings() {
+    // Two symlinks to the same directory cause scan_dir to list that directory
+    // twice unless directory listing caching is enabled.
+    let setup = || async {
+        let f = Fixture::new(CapsPatch::default()).await;
+        write_file(f.remote.path(), "real/data.txt", b"payload");
+        symlink_at(f.remote.path(), "link1", "real");
+        symlink_at(f.remote.path(), "link2", "real");
+        f
+    };
+    let f = setup().await;
+    f.set_settings("cache:enable", "no");
+    let plain = f
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                dereference: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(plain.success(), "errors: {:?}", plain.errors);
+    let calls_plain = f.faults().list_calls;
+
+    let f2 = setup().await;
+    f2.set_settings("cache:enable", "no");
+    let cached = f2
+        .ops
+        .mirror_ops()
+        .mirror(
+            None,
+            None,
+            MirrorOpts {
+                dereference: true,
+                use_cache: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(cached.success(), "errors: {:?}", cached.errors);
+    let calls_cached = f2.faults().list_calls;
+    assert!(
+        calls_cached < calls_plain,
+        "expected --use-cache to reduce list calls: cached={calls_cached}, plain={calls_plain}"
+    );
+    assert_eq!(f2.read_local("real/data.txt"), b"payload");
+}

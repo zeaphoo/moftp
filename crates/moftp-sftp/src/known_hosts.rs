@@ -6,11 +6,16 @@
 //! key types.
 
 use std::fmt;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use data_encoding::BASE64_MIME;
 use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::ssh_key::{self, PublicKey};
+use russh::keys::PublicKeyBase64;
 use sha1::Sha1;
 
 /// Default location of the user's known_hosts file.
@@ -243,7 +248,7 @@ fn hashed_match(target: &str, pattern: &str) -> bool {
 }
 
 /// Simple glob matcher for OpenSSH host patterns (`*` and `?`).
-fn wildcard_match(text: &str, pattern: &str) -> bool {
+pub(crate) fn wildcard_match(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
@@ -270,34 +275,141 @@ fn wildcard_match(text: &str, pattern: &str) -> bool {
     pi == p.len()
 }
 
-/// Verify a server's host key according to SPEC.md §5.3.
+/// Format a standard `known_hosts` line for `host:port` and `key`.
 ///
-/// `path` overrides the default `~/.ssh/known_hosts`. When `auto_confirm` is
-/// true (or `ssl:verify-certificate=false` in Settings, handled by the caller),
-/// any key is accepted with a warning.
-pub fn check_host_key(
+/// Port 22 uses the plain host name; non-22 ports use `[host]:port`.
+pub fn format_known_hosts_line(host: &str, port: u16, key: &PublicKey) -> String {
+    format!(
+        "{} {} {}\n",
+        host_port_key(host, port),
+        key.algorithm().as_str(),
+        key.public_key_base64()
+    )
+}
+
+/// Lock the sidecar `<path>.lock` file and run `f` while holding the lock.
+fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(unix)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        opts.mode(0o600);
+        let lock_file = opts.open(&lock_path)?;
+        let fd = lock_file.as_raw_fd();
+        // SAFETY: `fd` is a valid, open file descriptor; flock only touches it.
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = f();
+        // SAFETY: unlock the same valid descriptor even if `f` failed.
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        f()
+    }
+}
+
+fn set_known_hosts_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn open_append_600(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(path)?;
+    set_known_hosts_permissions(path)?;
+    Ok(file)
+}
+
+/// Append `host:port key` to `path` under a file lock if no entry exists yet.
+///
+/// Re-reads the file under the lock so concurrent writers never create duplicate
+/// lines; existing mismatching or revoked keys are never overwritten. Creates
+/// parent directories and sets permissions to `0600`.
+///
+/// Returns `Ok(true)` when a line was appended, `Ok(false)` when the key was
+/// already trusted, and an error on mismatch/revocation or IO failure.
+pub fn append_known_host(host: &str, port: u16, key: &PublicKey, path: &Path) -> io::Result<bool> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    with_file_lock(path, || {
+        let known = KnownHosts::load(path)?;
+        match known.verify(host, port, key) {
+            HostKeyVerdict::Trusted => return Ok(false),
+            HostKeyVerdict::Mismatch => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("host key mismatch for {}:{}", host, port),
+                ))
+            }
+            HostKeyVerdict::Revoked => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("host key for {}:{} is revoked", host, port),
+                ))
+            }
+            HostKeyVerdict::Unknown => {}
+        }
+        let existing = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let line = format_known_hosts_line(host, port, key);
+        let mut file = open_append_600(path)?;
+        if !existing.is_empty() && !existing.ends_with(b"\n") {
+            file.write_all(b"\n")?;
+        }
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
+        set_known_hosts_permissions(path)?;
+        Ok(true)
+    })
+}
+
+/// Verify a host key and, when `auto_confirm` is enabled and the host is
+/// *unknown*, learn the key by appending it to `known_hosts`.
+///
+/// A mismatching or `@revoked` key is always rejected, even with
+/// `auto_confirm` (prevents MITM overwrite of a legitimate entry).
+pub fn verify_or_learn(
     host: &str,
     port: u16,
     key: &PublicKey,
     path: Option<&Path>,
     auto_confirm: bool,
 ) -> Result<HostKeyVerdict, String> {
-    if auto_confirm {
-        tracing::warn!(
-            "accepting unverified SSH host key for {}:{} (auto-confirm enabled)",
-            host,
-            port
-        );
-        return Ok(HostKeyVerdict::Trusted);
-    }
-
     let path = match path
         .map(Path::to_path_buf)
         .or_else(default_known_hosts_path)
     {
         Some(p) => p,
         None => {
-            return Err("cannot locate ~/.ssh/known_hosts (set HOME or sftp:auto-confirm)".into())
+            if auto_confirm {
+                tracing::warn!(
+                    "accepting unverified SSH host key for {}:{} (no HOME for known_hosts)",
+                    host,
+                    port
+                );
+                return Ok(HostKeyVerdict::Trusted);
+            }
+            return Err("cannot locate ~/.ssh/known_hosts (set HOME or sftp:auto-confirm)".into());
         }
     };
     let known =
@@ -317,19 +429,49 @@ pub fn check_host_key(
         )),
         HostKeyVerdict::Mismatch => Err(format!(
             "SSH host key mismatch for {}:{} in {} ({fingerprint}); \
-             refusing connection (remove the stale entry or set sftp:auto-confirm)",
+             refusing connection (remove the stale entry; sftp:auto-confirm cannot override a changed key)",
             host,
             port,
             path.display()
         )),
-        HostKeyVerdict::Unknown => Err(format!(
-            "SSH host key for {}:{} is not in {} ({fingerprint}); \
-             refusing connection (add it to known_hosts or set sftp:auto-confirm)",
-            host,
-            port,
-            path.display()
-        )),
+        HostKeyVerdict::Unknown => {
+            if !auto_confirm {
+                return Err(format!(
+                    "SSH host key for {}:{} is not in {} ({fingerprint}); \
+                     refusing connection (add it to known_hosts or set sftp:auto-confirm)",
+                    host,
+                    port,
+                    path.display()
+                ));
+            }
+            tracing::warn!(
+                "accepting and recording unknown SSH host key for {}:{} ({fingerprint}) in {}",
+                host,
+                port,
+                path.display()
+            );
+            append_known_host(host, port, key, &path).map_err(|e| {
+                format!("cannot record SSH host key in {}: {e}", path.display())
+            })?;
+            Ok(HostKeyVerdict::Trusted)
+        }
     }
+}
+
+/// Verify a server's host key according to SPEC.md §5.3 (B3: auto-confirm learns).
+///
+/// `path` overrides the default `~/.ssh/known_hosts`. When `auto_confirm` is
+/// true (or `ssl:verify-certificate=false` in Settings, handled by the caller),
+/// an *unknown* key is accepted and appended to `known_hosts`; a mismatching
+/// or revoked key is rejected.
+pub fn check_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    path: Option<&Path>,
+    auto_confirm: bool,
+) -> Result<HostKeyVerdict, String> {
+    verify_or_learn(host, port, key, path, auto_confirm)
 }
 
 #[cfg(test)]
@@ -427,15 +569,143 @@ mod tests {
         let err = check_host_key("127.0.0.1", 22, &k2, Some(&path), false).unwrap_err();
         assert!(err.contains("mismatch"), "{err}");
         assert!(err.contains("sftp:auto-confirm"), "{err}");
-        assert_eq!(
-            check_host_key("127.0.0.1", 22, &k2, Some(&path), true).unwrap(),
-            HostKeyVerdict::Trusted
-        );
+        // B3: auto-confirm must NOT override a mismatching host key (MITM guard).
+        let err_auto = check_host_key("127.0.0.1", 22, &k2, Some(&path), true).unwrap_err();
+        assert!(err_auto.contains("mismatch"), "{err_auto}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, known_hosts_line("127.0.0.1", &k1) + "\n");
         assert_eq!(
             check_host_key("127.0.0.1", 22, &k1, Some(&path), false).unwrap(),
             HostKeyVerdict::Trusted
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_confirm_learns_and_persists_known_hosts() {
+        let k = key_from_seed(1);
+        let dir = temp_dir("learn");
+        let path = dir.join("nested").join("known_hosts");
+        assert!(check_host_key("127.0.0.1", 2222, &k, Some(&path), false)
+            .unwrap_err()
+            .contains("not in"));
+        assert!(!path.exists());
+        assert_eq!(
+            check_host_key("127.0.0.1", 2222, &k, Some(&path), true).unwrap(),
+            HostKeyVerdict::Trusted
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format_known_hosts_line("127.0.0.1", 2222, &k)
+        );
+        assert_eq!(
+            check_host_key("127.0.0.1", 2222, &k, Some(&path), false).unwrap(),
+            HostKeyVerdict::Trusted
+        );
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "known_hosts must be 0600, got {mode:04o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_line_uses_bracketed_non_22_port() {
+        let k = key_from_seed(0);
+        let (typ, b64) = key_type_and_b64(&k);
+        assert_eq!(
+            format_known_hosts_line("server.example", 22, &k),
+            format!("server.example {typ} {b64}\n")
+        );
+        assert_eq!(
+            format_known_hosts_line("server.example", 22001, &k),
+            format!("[server.example]:22001 {typ} {b64}\n")
+        );
+        assert_eq!(
+            format_known_hosts_line("::1", 2222, &k),
+            format!("[::1]:2222 {typ} {b64}\n")
+        );
+        let kh = KnownHosts::parse(&format_known_hosts_line("server.example", 22001, &k));
+        assert_eq!(
+            kh.verify("server.example", 22001, &k),
+            HostKeyVerdict::Trusted
+        );
+        assert_eq!(kh.verify("server.example", 22, &k), HostKeyVerdict::Unknown);
+    }
+
+    #[test]
+    fn concurrent_auto_confirm_writes_only_one_line() {
+        use std::sync::{Arc, Barrier};
+        let k = key_from_seed(2);
+        let dir = temp_dir("concurrent");
+        let path = Arc::new(dir.join("known_hosts"));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let path = Arc::clone(&path);
+            let barrier = Arc::clone(&barrier);
+            let key = k.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                check_host_key("127.0.0.1", 22001, &key, Some(&path), true)
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap().unwrap(), HostKeyVerdict::Trusted);
+        }
+        let text = std::fs::read_to_string(path.as_ref()).unwrap();
+        assert_eq!(text.lines().count(), 1, "duplicate lines: {text:?}");
+        assert_eq!(text, format_known_hosts_line("127.0.0.1", 22001, &k));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path.as_ref())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_does_not_add_newline_to_missing_trailing_newline() {
+        let k1 = key_from_seed(0);
+        let k2 = key_from_seed(1);
+        let dir = temp_dir("no-trailing-nl");
+        let path = dir.join("known_hosts");
+        std::fs::write(
+            &path,
+            format_known_hosts_line("other.example", 22, &k1).trim_end(),
+        )
+        .unwrap();
+        assert!(append_known_host("127.0.0.1", 2222, &k2, &path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}\n{}\n",
+                format_known_hosts_line("other.example", 22, &k1).trim_end(),
+                format_known_hosts_line("127.0.0.1", 2222, &k2).trim_end()
+            )
+        );
+        assert!(!append_known_host("127.0.0.1", 2222, &k2, &path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "moftp-kh-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
     }
 
     #[test]

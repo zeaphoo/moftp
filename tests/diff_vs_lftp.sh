@@ -138,7 +138,7 @@ mget sub1/*.txt -O $local/mget
 put $local/upload.txt -o upload.txt
 mput $local/mput_src/*.dat -O mput_remote
 pget -n 4 big.bin -o $local/pget/big.bin
-mirror --exclude-glob=*.log --exclude-glob=.hidden -P 3 . $local/mirror_down
+mirror -L --exclude-glob=*.log --exclude-glob=.hidden -P 3 . $local/mirror_down
 exit 0
 "
   local code=0
@@ -157,13 +157,13 @@ exit 0
   local fresh_script="
 set cmd:fail-exit yes
 open $MOFTP_TEST_S1_URL
-mirror --exclude-glob=*.log --exclude-glob=.hidden --dry-run . $local/dry_target
+mirror -L --exclude-glob=*.log --exclude-glob=.hidden --dry-run . $local/dry_target
 exit 0
 "
   local dry_script="
 set cmd:fail-exit yes
 open $MOFTP_TEST_S1_URL
-mirror --exclude-glob=*.log --exclude-glob=.hidden --dry-run . $local/mirror_down
+mirror -L --exclude-glob=*.log --exclude-glob=.hidden --dry-run . $local/mirror_down
 exit 0
 "
   local run_as
@@ -236,13 +236,13 @@ diff_status=0
   if diff -u "$DIFF/lftp.listing" "$DIFF/moftp.listing" > "$DIFF/listing.diff"; then
     echo "PASS: identical normalized listings"
   else
-    echo "DIFF (informational; symlink facts and default ls -a differ, see COMPATIBILITY.md):"
+    echo "DIFF (informational; see listing.diff):"
     head -n 40 "$DIFF/listing.diff"
   fi
   echo
   echo "--- Client stderr (for diagnostics) ---"
   echo "lftp stderr:"; tail -n 5 "$DIFF/lftp.stderr"
-  echo "moftp stderr:"; grep -v 'WARN.*transfer stream dropped' "$DIFF/moftp.stderr" | tail -n 5
+  echo "moftp stderr:"; tail -n 5 "$DIFF/moftp.stderr"
 } | tee "$REPORT"
 
 echo "diff_vs_lftp: report=$REPORT status=$diff_status" >&2

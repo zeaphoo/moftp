@@ -18,11 +18,11 @@ pub mod pget;
 pub mod single;
 
 pub use common::{
-    elapsed_since, hex_digest, link_cancel, local_exists, local_size, map_cancel_error,
-    resolve_local_target, resolve_remote, settings_read, sha256_file, sha256_reader, short_read,
-    sleep_or_cancel, temp_file_name, transfer_file, transfer_file_mode, transfer_file_with_hook,
-    verify_sha256, with_retry, AsciiMode, CancelLink, CancelReader, NoopHook, RetryPolicy,
-    TempFile, TransferHook, TransferStats,
+    elapsed_since, finish_reader, hex_digest, link_cancel, local_exists, local_size,
+    map_cancel_error, resolve_local_target, resolve_remote, settings_read, sha256_file,
+    sha256_reader, short_read, sleep_or_cancel, temp_file_name, transfer_file, transfer_file_mode,
+    transfer_file_with_hook, verify_sha256, with_retry, AsciiMode, CancelLink, CancelReader,
+    NoopHook, RetryPolicy, TempFile, TransferHook, TransferStats,
 };
 pub use mirror::{
     apply_filters, build_plan, execute, is_excluded, parse_cutoff, parse_mirror_args,
@@ -45,6 +45,9 @@ pub struct GetOpts {
     pub remove_source: bool,
     /// `-e`: erase the local target before starting.
     pub erase_target: bool,
+    /// `mirror --overwrite`: overwrite in place (temp-file + atomic commit)
+    /// without erasing, resuming or rejecting a larger existing local target.
+    pub overwrite_in_place: bool,
     /// `-a`: ASCII mode (CRLF -> LF).
     pub ascii: bool,
     /// `-P N`: file-level parallelism (used by batch helpers).
@@ -66,6 +69,7 @@ impl Default for GetOpts {
             continue_: false,
             remove_source: false,
             erase_target: false,
+            overwrite_in_place: false,
             ascii: false,
             parallel: 1,
             source_region: None,

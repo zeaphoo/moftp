@@ -649,3 +649,59 @@ async fn session_manager_and_job_manager_share_rate_limiter() {
     // A scoped manager shares the same limiter.
     assert_eq!(jobs.connection_limit().limit(), 6);
 }
+
+#[tokio::test]
+async fn repeat_count_stops_naturally_and_jobs_done_callback_fires() {
+    let s = settings();
+    let jobs = JobManager::new(Arc::clone(&s), RateLimiter::default());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_c = Arc::clone(&runs);
+    let exec: moftp_transfer::JobExecWithProgress = Arc::new(move |_, _| {
+        let runs = Arc::clone(&runs_c);
+        Box::pin(async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        })
+    });
+    let id = jobs.submit_repeat_with_count(
+        Duration::ZERO,
+        Duration::from_millis(5),
+        Some(3),
+        "repeat 3x",
+        exec,
+    );
+    assert_eq!(jobs.wait(Some(id)).await.unwrap(), 0);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    assert_eq!(jobs.job(id).unwrap().state, JobState::Done);
+
+    let notified = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&notified);
+    jobs.set_on_jobs_done(Some(Arc::new(move || flag.store(true, Ordering::SeqCst))));
+    let id2 = jobs.submit("one", exec_const(0));
+    assert_eq!(jobs.wait(Some(id2)).await.unwrap(), 0);
+    // Callback is invoked at the end of run_job, after `wait` sees Done.
+    wait_until(|| notified.load(Ordering::SeqCst)).await;
+}
+
+#[tokio::test]
+async fn queue_start_all_and_finish_callback() {
+    let s = settings();
+    let jobs = JobManager::new(Arc::clone(&s), RateLimiter::default());
+    let queue = QueueManager::new(Arc::clone(&s), jobs);
+    let fired = Arc::new(AtomicUsize::new(0));
+    let f = Arc::clone(&fired);
+    queue.set_on_queue_finish(Some(Arc::new(move || {
+        f.fetch_add(1, Ordering::SeqCst);
+    })));
+    queue.stop("site");
+    queue.enqueue("site", "echo A", exec_const(0), None);
+    queue.enqueue("site", "echo B", exec_const(0), None);
+    assert!(!queue.has_pending(), "stopped queue is ignored by wait");
+    assert_eq!(queue.items("site").len(), 2);
+    queue.start_all();
+    assert!(queue.has_pending());
+    wait_until(|| queue.items("site").is_empty() && !queue.has_pending()).await;
+    wait_until(|| fired.load(Ordering::SeqCst) >= 1).await;
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    queue.shutdown().await;
+}

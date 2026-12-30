@@ -1,18 +1,32 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::error::{Error, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 const BUF_SIZE: usize = 64 * 1024;
 
-/// Shared token-bucket rate limiter (bytes/sec), used across all concurrent transfers.
-/// All state is held in a `std::sync::Mutex` and never kept across an `.await`.
+/// Byte quotas shared by all sessions using a `RateLimiter`:
+/// `net:limit-max` (per session/connection) and `net:limit-total-max` (global).
+#[derive(Debug, Default)]
+struct QuotaState {
+    session_limit: AtomicU64,
+    total_limit: AtomicU64,
+    total_used: AtomicU64,
+}
+
+/// Shared token-bucket rate limiter (bytes/sec) plus transfer byte quotas,
+/// used across all concurrent transfers. All state is held in locks that are
+/// never kept across an `.await`.
 #[derive(Clone, Default)]
 pub struct RateLimiter {
     inner: Arc<Mutex<Bucket>>,
+    quota: Arc<QuotaState>,
+    session_used: Arc<AtomicU64>,
 }
 
 struct Bucket {
@@ -94,6 +108,74 @@ impl RateLimiter {
         } else {
             0
         }
+    }
+
+    /// Update `net:limit-max` (per-session bytes) and `net:limit-total-max`
+    /// (global bytes). `0` means unlimited. Hot `set` changes take effect on
+    /// the next transfer chunk.
+    pub fn set_limits(&self, session_max: u64, total_max: u64) {
+        self.quota
+            .session_limit
+            .store(session_max, Ordering::Relaxed);
+        self.quota.total_limit.store(total_max, Ordering::Relaxed);
+    }
+
+    /// Derive a per-session limiter sharing the rate bucket and the global
+    /// quota, but with an independent `net:limit-max` counter.
+    pub fn new_session_limiter(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            quota: Arc::clone(&self.quota),
+            session_used: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Charge `bytes` against the session and global limits without waiting
+    /// for rate tokens. Returns a descriptive error when a limit is exceeded.
+    pub fn charge(&self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let n = bytes as u64;
+        let session_limit = self.quota.session_limit.load(Ordering::Relaxed);
+        let total_limit = self.quota.total_limit.load(Ordering::Relaxed);
+        if session_limit > 0 {
+            let used = self.session_used.load(Ordering::Relaxed);
+            if used.saturating_add(n) > session_limit {
+                return Err(Error::Other(format!(
+                    "transfer byte limit exceeded: net:limit-max={session_limit} (already transferred {used} bytes)"
+                )));
+            }
+        }
+        if total_limit > 0 {
+            let mut used = self.quota.total_used.load(Ordering::Relaxed);
+            loop {
+                if used.saturating_add(n) > total_limit {
+                    return Err(Error::Other(format!(
+                        "global transfer byte limit exceeded: net:limit-total-max={total_limit} (already transferred {used} bytes)"
+                    )));
+                }
+                match self.quota.total_used.compare_exchange_weak(
+                    used,
+                    used + n,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => used = current,
+                }
+            }
+        }
+        if session_limit > 0 {
+            self.session_used.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Wait for rate tokens and charge `bytes` against the byte quotas.
+    pub async fn try_acquire(&self, bytes: usize) -> Result<()> {
+        self.acquire(bytes).await;
+        self.charge(bytes)
     }
 
     /// Wait until `bytes` tokens are available, consuming them.
@@ -182,6 +264,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for RateLimitedReader<R> {
                 buf.advance(read);
                 self.limiter.refund(self.reserved.saturating_sub(read));
                 self.reserved = 0;
+                if let Err(e) = self.limiter.charge(read) {
+                    return Poll::Ready(Err(std::io::Error::other(e.to_string())));
+                }
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => {
@@ -330,5 +415,24 @@ mod tests {
         tokio::io::copy(&mut reader, &mut out).await.unwrap();
         assert_eq!(out, data);
         assert!(start.elapsed() >= Duration::from_millis(90));
+    }
+
+    #[tokio::test]
+    async fn session_and_global_byte_quotas() {
+        let limiter = RateLimiter::default();
+        limiter.set_limits(100, 250);
+        let s1 = limiter.new_session_limiter();
+        let s2 = limiter.new_session_limiter();
+        assert!(s1.try_acquire(60).await.is_ok());
+        let err = s1.try_acquire(50).await.unwrap_err();
+        assert!(err.to_string().contains("net:limit-max=100"));
+        // s1's excess did not consume global quota; s2 has its own session budget.
+        assert!(s2.try_acquire(100).await.is_ok());
+        let s3 = limiter.new_session_limiter();
+        let err = s3.try_acquire(100).await.unwrap_err();
+        assert!(err.to_string().contains("net:limit-total-max=250"), "{err}");
+        // Raising limits at runtime takes effect immediately.
+        limiter.set_limits(0, 0);
+        assert!(s1.try_acquire(1000).await.is_ok());
     }
 }

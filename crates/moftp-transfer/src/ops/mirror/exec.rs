@@ -67,21 +67,15 @@ pub async fn execute(
         format!("{}\n", commands.join("\n"))
     };
 
+    if opts.is_script_mode() {
+        result.script = Some(script_text.clone());
+        write_mirror_output(&script_text, opts, &mut result).await?;
+        result.errors = errors.clone();
+        return Ok(result);
+    }
     if let Some(log_path) = &opts.log {
         append_log(log_path, &script_text).await?;
         result.log_path = Some(log_path.clone());
-    }
-
-    if opts.is_script_mode() {
-        result.script = Some(script_text.clone());
-        // `--script=-` / `--dry-run`: the CLI prints `result.script`
-        // through its own UTF-8 output handle.
-        if let Some(Some(path)) = &opts.script {
-            write_script(path, &script_text).await?;
-            result.script_path = Some(path.clone());
-        }
-        result.errors = errors.clone();
-        return Ok(result);
     }
 
     let op_cancel = cancel.child_token();
@@ -247,12 +241,32 @@ pub fn render_commands(
     lines
 }
 
+/// Persist `--script=FILE` and `--log=FILE` for a rendered command sequence.
+pub async fn write_mirror_output(
+    script_text: &str,
+    opts: &MirrorOpts,
+    result: &mut MirrorResult,
+) -> Result<()> {
+    if let Some(log_path) = &opts.log {
+        append_log(log_path, script_text).await?;
+        result.log_path = Some(log_path.clone());
+    }
+    if let Some(Some(path)) = &opts.script {
+        write_script(path, script_text).await?;
+        result.script_path = Some(path.clone());
+    }
+    Ok(())
+}
+
 fn render_transfer(t: &PlanTransfer, source: &Side, target: &Side, opts: &MirrorOpts) -> String {
     let mut cmd = if opts.reverse { "put" } else { "get" }.to_string();
     if opts.continue_ {
         cmd.push_str(" -c");
-    } else {
+    } else if opts.overwrite != Some(true) {
         cmd.push_str(" -e");
+    }
+    if opts.ascii {
+        cmd.push_str(" -a");
     }
     if let Some(n) = opts.pget_n {
         if !opts.reverse {
@@ -341,7 +355,9 @@ async fn run_transfers(
         let remove_source = opts.remove_source_files || opts.remove_source_dirs;
         // Without -c, mirror replaces target content; erasing also avoids
         // `get`/`put`'s partial-file resume short-circuit.
-        let erase_target = !continue_;
+        let erase_target = !continue_ && opts.overwrite != Some(true);
+        let overwrite_in_place = !continue_ && opts.overwrite == Some(true);
+        let ascii = opts.ascii;
         let no_perms = opts.no_perms;
         let allow_suid = opts.allow_suid;
         let allow_chown = opts.allow_chown;
@@ -359,6 +375,7 @@ async fn run_transfers(
                         output: Some(target.full(&t.target)),
                         continue_,
                         erase_target,
+                        ascii,
                         remove_source,
                         cancel: cancel.clone(),
                         ..Default::default()
@@ -383,6 +400,8 @@ async fn run_transfers(
                         output: Some(target.to_disk(&t.target)),
                         continue_,
                         erase_target,
+                        overwrite_in_place,
+                        ascii,
                         pget_n,
                         remove_source,
                         cancel: cancel.clone(),

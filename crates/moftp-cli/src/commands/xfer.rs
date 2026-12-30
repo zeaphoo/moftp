@@ -387,6 +387,7 @@ async fn run_get(
             continue_: flags.continue_ || force_continue,
             remove_source: flags.remove_source,
             erase_target: flags.erase_target,
+            overwrite_in_place: false,
             ascii: flags.ascii,
             parallel: flags.parallel.unwrap_or(1),
             source_region: flags.source_region,
@@ -674,6 +675,28 @@ async fn run_mirror(ctx: &CommandCtx, args: &[String], reverse: Option<bool>) ->
         Ok(v) => v,
         Err(e) => return fail(ctx, &e),
     };
+    {
+        let shared = ctx.settings();
+        let s = shared.read().unwrap_or_else(|e| e.into_inner());
+        if !opts.parallel_explicit {
+            let n = s.int("mirror:parallel"); // alias: mirror:parallel-transfer-count
+            if n > 0 {
+                opts.parallel = n as usize;
+            }
+        }
+        if opts.pget_n.is_none() {
+            let n = s.int("mirror:use-pget-n");
+            if n > 0 {
+                opts.pget_n = Some(n as usize);
+            }
+        }
+        if s.bool("mirror:skip-noaccess") {
+            opts.skip_noaccess = true;
+        }
+        if opts.overwrite.is_none() {
+            opts.overwrite = Some(s.bool("mirror:overwrite"));
+        }
+    }
     opts.cancel = cancel_token(ctx);
     register_target_dir(
         ctx,

@@ -62,6 +62,8 @@ struct QueueInner {
     running: Mutex<HashMap<String, (usize, String)>>,
     shutdown: AtomicBool,
     cancel: CancellationToken,
+    /// Optional notification when all started queues become idle (`cmd:at-queue-finish`).
+    on_queue_finish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Cloneable per-site FIFO queue manager.
@@ -83,6 +85,7 @@ impl QueueManager {
                 running: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
+                on_queue_finish: Mutex::new(None),
             }),
         }
     }
@@ -206,6 +209,37 @@ impl QueueManager {
         }
     }
 
+    /// Start all site queues, including ones explicitly stopped (`queue stop`)
+    /// or created by `queue` status. Used on non-kill exit (B4.2).
+    pub fn start_all(&self) {
+        let sites = self.inner.sites.lock().unwrap_or_else(|e| e.into_inner());
+        for site in sites.values() {
+            site.started.store(true, Ordering::SeqCst);
+            site.wake();
+        }
+    }
+
+    /// Install (or clear) a callback fired once whenever all started queues
+    /// drain. Invoked synchronously from the worker; callers needing async
+    /// work should spawn a task.
+    pub fn set_on_queue_finish(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .on_queue_finish
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    /// Cancel workers and all queued work immediately (used by `exit kill`).
+    pub fn cancel_all(&self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.cancel.cancel();
+        let sites = self.inner.sites.lock().unwrap_or_else(|e| e.into_inner());
+        for site in sites.values() {
+            site.wake();
+        }
+    }
+
     /// Format queue status (SPEC §4.2). Creates an empty stopped queue if
     /// `site_key` has no queue yet.
     pub fn status(&self, site_key: &str) -> String {
@@ -238,24 +272,7 @@ impl QueueManager {
     /// Stopped queues are ignored so `wait` cannot block on intentionally
     /// paused work.
     pub fn has_pending(&self) -> bool {
-        if !self
-            .inner
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
-            return true;
-        }
-        let sites = self.inner.sites.lock().unwrap_or_else(|e| e.into_inner());
-        sites.values().any(|site| {
-            site.started.load(Ordering::SeqCst)
-                && !site
-                    .items
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty()
-        })
+        has_pending_inner(&self.inner)
     }
 
     /// Wait until all started queues are drained, up to `timeout`.
@@ -392,6 +409,26 @@ impl QueueManager {
     }
 }
 
+fn has_pending_inner(inner: &QueueInner) -> bool {
+    if !inner
+        .running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return true;
+    }
+    let sites = inner.sites.lock().unwrap_or_else(|e| e.into_inner());
+    sites.values().any(|site| {
+        site.started.load(Ordering::SeqCst)
+            && !site
+                .items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    })
+}
+
 async fn run_worker(inner: Arc<QueueInner>, site: Arc<SiteQueue>) {
     let cancel = inner.cancel.child_token();
     loop {
@@ -435,5 +472,15 @@ async fn run_worker(inner: Arc<QueueInner>, site: Arc<SiteQueue>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&site.key);
+        if !has_pending_inner(&inner) {
+            let cb = inner
+                .on_queue_finish
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
     }
 }

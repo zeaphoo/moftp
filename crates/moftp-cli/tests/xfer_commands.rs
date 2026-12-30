@@ -366,3 +366,50 @@ fn transfer_error_exit_codes_and_hints() {
     );
     assert!(!err.contains("topsecret"), "password leaked: {err}");
 }
+
+#[test]
+fn a4_mirror_settings_and_new_options_via_cli() {
+    let fx = Fixture::new();
+    let remote = fx.dir("remote");
+    let local = fx.dir("local");
+    std::fs::create_dir_all(remote.join("sub")).unwrap();
+    std::fs::write(remote.join("one.txt"), b"one\r\n").unwrap();
+    std::fs::write(remote.join("sub/two.txt"), b"two\r\n").unwrap();
+    std::fs::write(remote.join("sub/skip.log"), b"log\r\n").unwrap();
+
+    // `mirror:parallel-transfer-count` / `mirror:use-pget-n` settings affect
+    // the dry-run command sequence.
+    let out = fx.run(&format!(
+        "{}set mirror:parallel-transfer-count 3; set mirror:use-pget-n 2; \
+         mirror --dry-run -O {} .",
+        fx.open(&remote),
+        local.display()
+    ));
+    assert_ok(&out);
+    let script = stdout(&out);
+    assert_eq!(script.lines().filter(|l| l.starts_with("get ")).count(), 3);
+    assert!(script.contains("--use-pget-n=2"), "stdout={script}");
+
+    // -O + --file/--directory with globs + --ascii + --use-cache + --skip-noaccess.
+    let out = fx.run(&format!(
+        "{}mirror --use-cache --skip-noaccess --ascii --exclude-glob='*.log' -O {} \
+         --file='one.txt' --file='*/*.txt'",
+        fx.open(&remote),
+        local.display()
+    ));
+    assert_ok(&out);
+    assert_eq!(std::fs::read(local.join("one.txt")).unwrap(), b"one\n");
+    assert_eq!(std::fs::read(local.join("sub/two.txt")).unwrap(), b"two\n");
+    assert!(!local.join("sub/skip.log").exists());
+
+    // mirror:overwrite=yes takes effect without an explicit --overwrite flag.
+    let out = fx.run(&format!(
+        "{}set mirror:overwrite yes; mirror --dry-run --ascii -O {} .",
+        fx.open(&remote),
+        local.display()
+    ));
+    assert_ok(&out);
+    assert!(stdout(&out)
+        .lines()
+        .any(|l| l.starts_with("get ") && !l.contains(" -e")));
+}

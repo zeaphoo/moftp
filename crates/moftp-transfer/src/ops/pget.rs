@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use crate::ops::common::{
     elapsed_since, link_cancel, local_size, map_cancel_error, resolve_local_target, resolve_remote,
     settings_read, short_read, transfer_file, transfer_file_mode, verify_sha256, with_retry,
-    AsciiMode, CancelLink, RetryPolicy, TempFile, TransferHook, TransferStats,
+    AsciiMode, CancelLink, LocalTarget, OverwritePlan, RetryPolicy, TempFile, TransferHook,
+    TransferStats,
 };
 use crate::ops::{GetOpts, PgetOpts};
 use crate::session::SessionManager;
@@ -175,6 +176,53 @@ pub async fn pget(
     remote: &str,
     opts: PgetOpts,
 ) -> Result<PgetOutcome> {
+    // B1.2: protect the merged local target before downloading any chunks.
+    let session = manager.current()?;
+    let dest_setting = if opts.output.is_none() && opts.base.is_none() {
+        let d = settings_read(&manager.settings()).string("xfer:destination-directory");
+        (!d.is_empty()).then(|| PathBuf::from(d))
+    } else {
+        None
+    };
+    let local = resolve_local_target(
+        &session,
+        &resolve_remote(&session, remote).await,
+        opts.output.as_deref(),
+        opts.base.as_deref().or(dest_setting.as_deref()),
+    )?;
+    let plan = if !opts.continue_ && !opts.erase_target {
+        let settings = settings_read(&manager.settings()).clone();
+        Some(OverwritePlan::prepare(LocalTarget(local), &settings).await?)
+    } else {
+        None
+    };
+    let mut opts = opts;
+    if let Some(plan) = &plan {
+        opts.output = Some(plan.target.0.clone());
+        opts.base = None;
+    }
+    let result = pget_inner(manager, remote, opts).await;
+    match result {
+        Ok(outcome) => {
+            if let Some(plan) = plan {
+                plan.on_success().await?;
+            }
+            Ok(outcome)
+        }
+        Err(e) => {
+            if let Some(plan) = plan {
+                plan.on_failure().await;
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn pget_inner(
+    manager: &Arc<SessionManager>,
+    remote: &str,
+    opts: PgetOpts,
+) -> Result<PgetOutcome> {
     let start = Instant::now();
     let session = manager.current()?;
     manager.sync_rate_limiter();
@@ -307,7 +355,7 @@ pub async fn pget(
     }));
     status_state.lock().await.flush().await?;
 
-    let limiter = manager.rate_limiter();
+    let limiter = manager.session_rate_limiter();
     let progress = manager.progress();
     let mut set = JoinSet::new();
 

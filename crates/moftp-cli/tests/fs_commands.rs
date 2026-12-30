@@ -114,8 +114,11 @@ fn open_navigation_and_listings() {
     assert!(s.contains("a.txt") && s.contains("sub"), "{s}");
     assert!(s.contains(".hidden"), "{s}");
     assert!(s.contains("sub/"), "cls -F classify: {s}");
-    assert_eq!(lines[9], "a.txt");
-    assert_eq!(lines[10], "sub");
+    // Dotfiles are visible by default (server decides); `ls -1` and `nlist`
+    // therefore include `.hidden` on LocalFs.
+    assert_eq!(&lines[1..4], &[".hidden", "a.txt", "sub"]);
+    assert_eq!(lines[11], "a.txt");
+    assert_eq!(lines[12], "sub");
     assert!(s.contains(&tree.join("sub").to_string_lossy().into_owned()));
     assert!(s.contains("[0] file://"), "session listing: {s}");
 }

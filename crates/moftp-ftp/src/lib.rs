@@ -8,6 +8,7 @@ mod tls;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use moftp_core::error::{Error, Result};
-use moftp_core::fs::{BoxReader, RemoteFs};
+use moftp_core::fs::{BoxFuture, BoxReader, FinishableRead, RemoteFs};
 use moftp_core::path::{basename, dirname, join_remote, normalize_remote};
 use moftp_core::settings::Settings;
 use moftp_core::types::{Caps, ConnectionUrl, Entry, EntryKind, Protocol};
@@ -28,6 +29,7 @@ use suppaftp::Status;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 use tracing::debug;
 
@@ -144,15 +146,114 @@ fn civil_to_utc(
         .map(|dt| dt.and_utc())
 }
 
-/// A readable data stream that keeps the FTP control mutex locked until dropped.
+/// Guard holding both the transfer slot and the control mutex. Every normal
+/// control command acquires it so commands cannot interleave with an active
+/// data transfer; keep-alives use [`FtpBackend::control_lock`] instead.
+pub struct FtpControlGuard {
+    _transfer: OwnedMutexGuard<()>,
+    client: OwnedMutexGuard<FtpClient>,
+}
+
+impl Deref for FtpControlGuard {
+    type Target = FtpClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl DerefMut for FtpControlGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
+/// Resolve the FTP keep-alive command and interval (B1.4):
+/// `ftp:nop-interval` gates the interval; `ftp:use-site-idle` switches from
+/// `NOOP` to `SITE IDLE <net:idle>`.
+pub fn keepalive_spec(settings: &Settings) -> Option<(Duration, String)> {
+    let secs = settings.int("ftp:nop-interval");
+    if secs <= 0 {
+        return None;
+    }
+    let cmd = if settings.bool("ftp:use-site-idle") {
+        format!("SITE IDLE {}", settings.int("net:idle").max(0))
+    } else {
+        "NOOP".to_string()
+    };
+    Some((Duration::from_secs(secs as u64), cmd))
+}
+
+/// A readable data stream that holds the FTP transfer slot until dropped.
+/// Control commands (including `NOOP` / `SITE IDLE` keep-alives) are sent
+/// while holding the control mutex, preserving control-channel serialization.
 /// An idle read aborts the transfer (when `ftp:use-abor` is enabled) and yields
-/// a retryable `io::ErrorKind::TimedOut`.
+/// a retryable `io::ErrorKind::TimedOut`. Call [`FtpReader::finish`] after EOF
+/// to close the data socket and read the completion reply explicitly.
 pub struct FtpReader {
-    guard: Option<OwnedMutexGuard<FtpClient>>,
+    control: Arc<Mutex<FtpClient>>,
+    transfer_guard: Option<OwnedMutexGuard<()>>,
+    keep_task: Option<JoinHandle<()>>,
+    keep_active: Arc<AtomicBool>,
     stream: Option<FtpDataStream>,
     idle: Duration,
     use_abor: bool,
+    limit: Option<u64>,
     timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl FtpReader {
+    fn stop_keepalive(&mut self) {
+        self.keep_active.store(false, Ordering::Relaxed);
+        if let Some(task) = self.keep_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Finalize the data transfer: stop keep-alives, close the data connection
+    /// and read the server's completion reply under the control mutex.
+    ///
+    /// For a length-limited read (e.g. a `pget` chunk), the server may report
+    /// `426 Transfer aborted` because the client stopped before EOF; that reply
+    /// is expected and treated as success.
+    pub async fn finish(&mut self) -> Result<()> {
+        self.timer = None;
+        self.stop_keepalive();
+        let limited = self.limit.is_some();
+        let result = match self.stream.take() {
+            Some(stream) => {
+                let guard = tokio::time::timeout(self.idle, Arc::clone(&self.control).lock_owned())
+                    .await
+                    .map_err(|_| Error::Timeout)?;
+                tokio::time::timeout(self.idle, stream.finish())
+                    .await
+                    .inspect(|_| drop(guard))
+            }
+            None => return Ok(()),
+        };
+        // Release the transfer slot just like the control mutex above, so a
+        // subsequent transfer can start even while this reader is still in scope.
+        self.transfer_guard.take();
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if limited && is_transfer_aborted(&e) => Ok(()),
+            Ok(Err(e)) => Err(make_error(e)),
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+}
+
+impl FinishableRead for FtpReader {
+    fn finish(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(FtpReader::finish(self))
+    }
+}
+
+fn is_transfer_aborted(e: &FtpError) -> bool {
+    match e {
+        FtpError::UnexpectedResponse(resp) => resp.status.code() == Status::TransferAborted.code(),
+        _ => false,
+    }
 }
 
 impl AsyncRead for FtpReader {
@@ -162,7 +263,7 @@ impl AsyncRead for FtpReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.guard.is_none() || this.stream.is_none() {
+        if this.transfer_guard.is_none() || this.stream.is_none() || this.limit == Some(0) {
             return Poll::Ready(Ok(()));
         }
         if this.timer.is_none() {
@@ -176,27 +277,65 @@ impl AsyncRead for FtpReader {
             .poll(cx)
             .is_ready()
         {
-            let guard = this.guard.take();
+            this.stop_keepalive();
             let stream = this.stream.take();
             this.timer = None;
-            if let (Some(mut guard), Some(stream)) = (guard, stream) {
+            if let Some(stream) = stream {
                 if this.use_abor {
+                    let control = Arc::clone(&this.control);
                     // ABOR is async; poll_read is sync, so finish cleanup in a task.
                     tokio::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(10), guard.abort(stream))
-                            .await;
+                        {
+                            let mut guard = control.lock_owned().await;
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(10), guard.abort(stream))
+                                    .await;
+                        }
                     });
                 }
-                // With use_abor=false, dropping both closes the data socket and
-                // releases the control mutex; the pending reply is drained by
-                // suppaftp on the next control command.
+                // With use_abor=false, dropping the stream closes the data socket;
+                // the pending reply is drained by suppaftp on the next command.
             }
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "FTP data channel idle timeout",
             )));
         }
-        let res = Pin::new(this.stream.as_mut().expect("stream present")).poll_read(cx, buf);
+        let before = buf.filled().len();
+        let res = match this.limit {
+            Some(rem) if rem < (buf.remaining() as u64) => {
+                // Clamp the read to the remaining byte budget without reading
+                // past the requested range (used by pget chunks / REST ranges).
+                let (res, bytes) = {
+                    let mut sub = buf.take(rem as usize);
+                    let res = Pin::new(this.stream.as_mut().expect("stream present"))
+                        .poll_read(cx, &mut sub);
+                    let bytes = if matches!(res, Poll::Ready(Ok(()))) {
+                        sub.filled().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    (res, bytes)
+                };
+                if matches!(res, Poll::Ready(Ok(()))) {
+                    buf.put_slice(&bytes);
+                    if let Some(rem) = this.limit.as_mut() {
+                        *rem -= bytes.len() as u64;
+                    }
+                }
+                res
+            }
+            _ => {
+                let res =
+                    Pin::new(this.stream.as_mut().expect("stream present")).poll_read(cx, buf);
+                if let Poll::Ready(Ok(())) = &res {
+                    if let Some(rem) = this.limit.as_mut() {
+                        *rem -= (buf.filled().len() - before) as u64;
+                    }
+                }
+                res
+            }
+        };
         if res.is_ready() {
             this.timer = None;
         }
@@ -206,9 +345,10 @@ impl AsyncRead for FtpReader {
 
 impl Drop for FtpReader {
     fn drop(&mut self) {
-        // Drop the data stream before releasing the control mutex.
+        self.stop_keepalive();
+        // Drop the data stream before releasing the transfer slot.
         self.stream.take();
-        self.guard.take();
+        self.transfer_guard.take();
     }
 }
 
@@ -219,9 +359,15 @@ pub struct FtpBackend {
     cwd: StdMutex<String>,
     caps: Caps,
     features: BTreeMap<String, Option<String>>,
+    /// FEAT indicates POSIX `LIST -l` output (used to cross-check symlinks).
+    posix_list: bool,
     mode: StdMutex<Mode>,
     connect_timeout: Duration,
     idle_timeout: Duration,
+    /// Serializes data-channel operations while leaving the control mutex free
+    /// for keep-alive commands during a transfer.
+    transfer_lock: Arc<Mutex<()>>,
+    keepalive: Option<(Duration, String)>,
     closed: AtomicBool,
 }
 
@@ -230,6 +376,8 @@ impl FtpBackend {
     pub async fn connect(url: ConnectionUrl, settings: Settings) -> Result<Self> {
         let (mut ftp, caps, features, mode, _peer, connect_timeout, idle_timeout) =
             Self::connect_inner(&url, &settings).await?;
+        let posix_list = posix_list_from_features(&features);
+        let keepalive = keepalive_spec(&settings);
         let cwd = ftp
             .pwd()
             .await
@@ -249,11 +397,53 @@ impl FtpBackend {
             cwd: StdMutex::new(cwd),
             caps,
             features,
+            posix_list,
             mode: StdMutex::new(mode),
             connect_timeout,
             idle_timeout,
+            transfer_lock: Arc::new(Mutex::new(())),
+            keepalive,
             closed: AtomicBool::new(false),
         })
+    }
+
+    /// Spawn a periodic keep-alive task that acquires the control mutex only
+    /// between its own commands, so control-channel serialization is preserved.
+    fn spawn_keepalive(&self, active: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+        let (interval, cmd) = self.keepalive.clone()?;
+        let control = Arc::clone(&self.inner);
+        let timeout = self.connect_timeout;
+        let flag = Arc::clone(&active);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await; // consume the immediate first tick
+            loop {
+                ticker.tick().await;
+                if !flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut guard) =
+                    tokio::time::timeout(timeout, Arc::clone(&control).lock_owned()).await
+                else {
+                    break;
+                };
+                let res = tokio::time::timeout(timeout, async {
+                    if cmd == "NOOP" {
+                        guard.noop().await.map(|_| ())
+                    } else {
+                        guard
+                            .custom_command(&cmd, &[Status::CommandOk])
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await;
+                drop(guard);
+                if !matches!(res, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }))
     }
 
     async fn connect_inner(
@@ -438,11 +628,24 @@ impl FtpBackend {
         join_remote(&self.cwd(), path)
     }
 
-    async fn lock(&self) -> Result<OwnedMutexGuard<FtpClient>> {
+    /// Acquire the control mutex only (used by keep-alives and by transfer
+    /// methods that already hold `transfer_lock`).
+    async fn control_lock(&self) -> Result<OwnedMutexGuard<FtpClient>> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::NotConnected("FTP connection closed".into()));
         }
         Ok(Arc::clone(&self.inner).lock_owned().await)
+    }
+
+    /// Acquire both the transfer slot and the control mutex, serializing all
+    /// control commands against in-flight data transfers.
+    async fn lock(&self) -> Result<FtpControlGuard> {
+        let transfer = Arc::clone(&self.transfer_lock).lock_owned().await;
+        let client = self.control_lock().await?;
+        Ok(FtpControlGuard {
+            _transfer: transfer,
+            client,
+        })
     }
 
     /// Retry a data-channel operation once with PASV if EPSV is refused (522).
@@ -513,6 +716,34 @@ impl FtpBackend {
         Ok(body)
     }
 
+    /// `ftp:list-options` tokens, with `-la` merged when `long_all` is set.
+    fn list_option_tokens(&self, long_all: bool) -> Vec<String> {
+        let raw: Vec<String> = self
+            .settings
+            .string("ftp:list-options")
+            .split_whitespace()
+            .filter(|t| !t.contains(['\r', '\n']))
+            .map(str::to_string)
+            .collect();
+        if !long_all {
+            return raw;
+        }
+        let mut tokens = vec!["-la".to_string()];
+        tokens.extend(raw.into_iter().filter(|t| {
+            let t = t.trim_start_matches('-');
+            !t.is_empty() && t.chars().all(|c| matches!(c, 'a' | 'l'))
+        }));
+        tokens
+    }
+
+    fn list_arg(options: &[String], path: Option<&str>) -> Option<String> {
+        let mut parts: Vec<&str> = options.iter().map(String::as_str).collect();
+        if let Some(p) = path {
+            parts.push(p);
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
     /// Run MLSD (preferred) or LIST with the SPEC.md §5.1 path fallbacks.
     async fn list_lines_with_fallback(
         &self,
@@ -526,7 +757,7 @@ impl FtpBackend {
             candidates.push(dir.trim_end_matches('/').to_string());
         }
         for candidate in &candidates {
-            match self.list_lines(ftp, Some(candidate.as_str())).await {
+            match self.list_lines(ftp, Some(candidate.as_str()), false).await {
                 Ok(lines) => return Ok((lines, candidate.clone())),
                 Err(e) => last_err = Some(e),
             }
@@ -536,7 +767,7 @@ impl FtpBackend {
             if let Ok(orig) = ftp.pwd().await {
                 match ftp.cwd(dir).await {
                     Ok(()) => {
-                        let lines = self.list_lines(ftp, None).await;
+                        let lines = self.list_lines(ftp, None, false).await;
                         let _ = ftp.cwd(&orig).await;
                         if let Ok(lines) = lines {
                             return Ok((lines, dir.to_string()));
@@ -549,32 +780,75 @@ impl FtpBackend {
         Err(last_err.unwrap_or_else(|| Error::Remote(format!("cannot list {dir}"))))
     }
 
-    async fn list_lines(&self, ftp: &mut FtpClient, path: Option<&str>) -> Result<Vec<String>> {
-        use std::fmt::Write as _;
-        let mut label = String::new();
-        if let Some(p) = path {
-            let _ = write!(label, "{p}");
-        }
-        let use_mlsd = self.caps.mlsd;
+    /// Issue MLSD (unless `long_all` requests POSIX LIST -la) or LIST with
+    /// `ftp:list-options` appended (A2), retrying without options if rejected.
+    async fn list_lines(
+        &self,
+        ftp: &mut FtpClient,
+        path: Option<&str>,
+        long_all: bool,
+    ) -> Result<Vec<String>> {
+        let path = path.map(str::to_string);
+        let options = self.list_option_tokens(long_all);
+        let has_opts = !options.is_empty();
+        let arg = Self::list_arg(&options, path.as_deref());
+        let use_mlsd = self.caps.mlsd && !long_all;
         self.data_with_fallback(ftp, move |ftp| {
-            let label = label.clone();
+            let arg = arg.clone();
+            let path = path.clone();
             Box::pin(async move {
-                let p = if label.is_empty() {
-                    None
-                } else {
-                    Some(label.as_str())
-                };
                 if use_mlsd {
-                    match ftp.mlsd(p).await {
+                    match ftp.mlsd(path.as_deref()).await {
                         Ok(lines) => return Ok(lines),
                         Err(e) if !mlsd_unsupported(&e) => return Err(make_error(e)),
                         Err(_) => {} // fall back to LIST
                     }
                 }
-                ftp.list(p).await.map_err(make_error)
+                match ftp.list(arg.as_deref()).await {
+                    Ok(lines) => Ok(lines),
+                    Err(_) if has_opts && !long_all => {
+                        // Some servers (including pyftpdlib) reject LIST flags
+                        // combined with an explicit path.
+                        ftp.list(path.as_deref()).await.map_err(make_error)
+                    }
+                    Err(e) => Err(make_error(e)),
+                }
             })
         })
         .await
+    }
+
+    /// Cross-check MLSD entries with POSIX `LIST -la` symlink facts (A5).
+    /// Only triggered when FEAT suggests POSIX LIST support and no MLSD entry
+    /// already carries a symlink fact; failures are silently ignored.
+    async fn cross_check_symlinks(&self, ftp: &mut FtpClient, dir: &str, entries: &mut [Entry]) {
+        if !self.posix_list
+            || entries.is_empty()
+            || entries.iter().any(|e| e.kind == EntryKind::Link)
+        {
+            return;
+        }
+        let tz = self.settings.string("ftp:timezone");
+        let lines = match self.list_lines(ftp, Some(dir), true).await {
+            Ok(lines) => lines,
+            Err(_) => {
+                // Servers such as pyftpdlib only accept `LIST -la` relative to
+                // the current working directory, not with an explicit path.
+                let orig = ftp.pwd().await.ok();
+                if ftp.cwd(dir).await.is_err() {
+                    return;
+                }
+                let lines = self.list_lines(ftp, None, true).await;
+                if let Some(orig) = orig {
+                    let _ = ftp.cwd(&orig).await;
+                }
+                match lines {
+                    Ok(lines) => lines,
+                    Err(_) => return,
+                }
+            }
+        };
+        parse::merge_posix_symlinks(entries, &lines, dir, &tz);
     }
 
     /// Open a data stream, handling `REST` for 64-bit offsets and EPSV→PASV fallback.
@@ -683,6 +957,20 @@ fn mlsd_unsupported(e: &FtpError) -> bool {
     }
 }
 
+/// FEAT advertises POSIX-style `LIST -l` output (RFC 3659 `perm`/`unix.mode`
+/// facts in MLST, or an explicit `UNIX` feature).  Servers in this category
+/// usually emit `name -> target` for symlinks in `LIST -la` even when MLSD
+/// omits `type=OS.unix=slink:*`.
+fn posix_list_from_features(features: &BTreeMap<String, Option<String>>) -> bool {
+    if features.contains_key("UNIX") {
+        return true;
+    }
+    features
+        .get("MLST")
+        .and_then(|v| v.as_deref())
+        .is_some_and(|facts| facts.to_ascii_lowercase().contains("perm"))
+}
+
 fn caps_from_features(
     features: &BTreeMap<String, Option<String>>,
     settings: &Settings,
@@ -741,7 +1029,7 @@ async fn copy_to_data(
 }
 
 async fn abort_stream(
-    mut guard: OwnedMutexGuard<FtpClient>,
+    mut guard: impl DerefMut<Target = FtpClient>,
     stream: FtpDataStream,
     use_abor: bool,
     idle: Duration,
@@ -827,7 +1115,8 @@ impl RemoteFs for FtpBackend {
             Some(p) => self.abs(p),
             None => self.cwd(),
         };
-        let mut ftp = self.lock().await?;
+        let _transfer = Arc::clone(&self.transfer_lock).lock_owned().await;
+        let mut ftp = self.control_lock().await?;
         // SPEC §1.1: listing a file must fail.  RFC 959 servers such as
         // pyftpdlib accept `LIST <file>` and return a single line instead.
         if self.caps.size && self.size_with_lock(&mut ftp, &dir).await.is_ok() {
@@ -835,7 +1124,7 @@ impl RemoteFs for FtpBackend {
         }
         let (lines, listed_dir) = self.list_lines_with_fallback(&mut ftp, &dir).await?;
         let tz = self.settings.string("ftp:timezone");
-        let entries = parse_lines(&lines, &listed_dir, &tz);
+        let mut entries = parse_lines(&lines, &listed_dir, &tz);
         if !self.caps.size && entries.len() == 1 {
             let expected =
                 normalize_remote(&format!("{}/{}", dir.trim_end_matches('/'), basename(&dir)));
@@ -843,6 +1132,8 @@ impl RemoteFs for FtpBackend {
                 return Err(Error::Path(format!("not a directory: {dir}")));
             }
         }
+        self.cross_check_symlinks(&mut ftp, &listed_dir, &mut entries)
+            .await;
         Ok(entries)
     }
 
@@ -987,7 +1278,8 @@ impl RemoteFs for FtpBackend {
     }
 
     async fn read_range(&self, path: &str, offset: u64, limit: Option<u64>) -> Result<BoxReader> {
-        let mut guard = self.lock().await?;
+        let transfer_guard = Arc::clone(&self.transfer_lock).lock_owned().await;
+        let mut guard = self.control_lock().await?;
         let target = self.abs(path);
         // RFC 3659 servers (e.g. pyftpdlib) reject REST beyond EOF with 554.
         // SPEC §1.1 requires an empty stream instead of sending that REST.
@@ -1002,21 +1294,26 @@ impl RemoteFs for FtpBackend {
         let stream = self
             .open_transfer(&mut guard, TransferKind::Retr, &target, offset)
             .await?;
+        drop(guard);
+        let keep_active = Arc::new(AtomicBool::new(true));
+        let keep_task = self.spawn_keepalive(Arc::clone(&keep_active));
         let reader = FtpReader {
-            guard: Some(guard),
+            control: Arc::clone(&self.inner),
+            transfer_guard: Some(transfer_guard),
+            keep_task,
+            keep_active,
             stream: Some(stream),
             idle: self.idle_timeout,
             use_abor: self.settings.bool("ftp:use-abor"),
+            limit,
             timer: None,
         };
-        Ok(match limit {
-            Some(n) => Box::pin(reader.take(n)),
-            None => Box::pin(reader),
-        })
+        Ok(Box::pin(reader))
     }
 
     async fn write_from(&self, path: &str, offset: u64, reader: BoxReader) -> Result<u64> {
-        let mut guard = self.lock().await?;
+        let _transfer = Arc::clone(&self.transfer_lock).lock_owned().await;
+        let mut guard = self.control_lock().await?;
         let target = self.abs(path);
         let kind = if offset > 0 && self.caps.rest_upload {
             TransferKind::Stor
@@ -1028,7 +1325,16 @@ impl RemoteFs for FtpBackend {
         let mut stream = self
             .open_transfer(&mut guard, kind, &target, offset)
             .await?;
-        match copy_to_data(reader, &mut stream, self.idle_timeout).await {
+        drop(guard);
+        let keep_active = Arc::new(AtomicBool::new(true));
+        let keep_task = self.spawn_keepalive(Arc::clone(&keep_active));
+        let res = copy_to_data(reader, &mut stream, self.idle_timeout).await;
+        keep_active.store(false, Ordering::Relaxed);
+        if let Some(task) = keep_task {
+            task.abort();
+        }
+        let guard = Arc::clone(&self.inner).lock_owned().await;
+        match res {
             Ok(written) => {
                 match tokio::time::timeout(self.idle_timeout, stream.finish()).await {
                     Ok(Ok(())) => Ok(written),

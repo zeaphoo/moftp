@@ -381,6 +381,9 @@ struct ManagerInner {
     jobs: Mutex<BTreeMap<usize, Arc<JobControl>>>,
     next_id: AtomicUsize,
     exit_policy: Mutex<ExitPolicy>,
+    /// Optional notification when the manager transitions to no active jobs
+    /// (used by the CLI to fire `cmd:at-finish`).
+    on_jobs_done: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Cloneable manager for background jobs (WBS T7.1 / T7.2 / T7.5).
@@ -400,6 +403,7 @@ impl JobManager {
                 jobs: Mutex::new(BTreeMap::new()),
                 next_id: AtomicUsize::new(1),
                 exit_policy: Mutex::new(ExitPolicy::default()),
+                on_jobs_done: Mutex::new(None),
             }),
         }
     }
@@ -473,6 +477,17 @@ impl JobManager {
         Ok(policy)
     }
 
+    /// Install (or clear) a callback fired once whenever the last active job
+    /// finishes. Callbacks are invoked synchronously; embedders that need to
+    /// run async commands should spawn a task from the callback.
+    pub fn set_on_jobs_done(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .on_jobs_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
     /// Submit an arbitrary command body as a background job; returns its 1-based id.
     pub fn submit(&self, label: impl Into<String>, exec: JobExec) -> usize {
         let progress_exec: JobExecWithProgress = Arc::new(move |token, _| exec(token));
@@ -490,7 +505,7 @@ impl JobManager {
         label: impl Into<String>,
         exec: JobExecWithProgress,
     ) -> usize {
-        self.spawn_job(label.into(), exec, None, None)
+        self.spawn_job(label.into(), exec, None, None, None)
     }
 
     /// Submit a transfer closure. Its [`CancellationToken`] is linked to the
@@ -512,7 +527,7 @@ impl JobManager {
                 Ok(0)
             })
         });
-        self.spawn_job(label.into(), exec, None, None)
+        self.spawn_job(label.into(), exec, None, None, None)
     }
 
     /// Submit a job whose body starts after `delay`; the job stays `Queued`
@@ -523,7 +538,7 @@ impl JobManager {
         label: impl Into<String>,
         exec: JobExecWithProgress,
     ) -> usize {
-        self.spawn_job(label.into(), exec, Some(delay), None)
+        self.spawn_job(label.into(), exec, Some(delay), None, None)
     }
 
     /// Submit a job that executes `exec` every `interval`, pausing in `Queued`
@@ -535,11 +550,26 @@ impl JobManager {
         label: impl Into<String>,
         exec: JobExecWithProgress,
     ) -> usize {
+        self.submit_repeat_with_count(delay, interval, None, label, exec)
+    }
+
+    /// Like [`Self::submit_repeat`], with an optional execution count limit
+    /// (`repeat -c <count>`). Once `count` executions complete the job enters
+    /// `Done` (or `Failed` if the last execution failed) naturally.
+    pub fn submit_repeat_with_count(
+        &self,
+        delay: Duration,
+        interval: Duration,
+        count: Option<usize>,
+        label: impl Into<String>,
+        exec: JobExecWithProgress,
+    ) -> usize {
         self.spawn_job(
             label.into(),
             exec,
             (delay > Duration::ZERO).then_some(delay),
             Some(interval.max(Duration::from_millis(1))),
+            count.filter(|&n| n > 0),
         )
     }
 
@@ -728,6 +758,7 @@ impl JobManager {
         exec: JobExecWithProgress,
         delay: Option<Duration>,
         repeat: Option<Duration>,
+        repeat_count: Option<usize>,
     ) -> usize {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let ctrl = Arc::new(JobControl {
@@ -751,7 +782,8 @@ impl JobManager {
         let mgr = self.clone();
         let task_ctrl = Arc::clone(&ctrl);
         let handle = tokio::spawn(async move {
-            mgr.run_job(task_ctrl, exec, delay, repeat).await;
+            mgr.run_job(task_ctrl, exec, delay, repeat, repeat_count)
+                .await;
         });
         *ctrl.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         id
@@ -763,8 +795,33 @@ impl JobManager {
         exec: JobExecWithProgress,
         delay: Option<Duration>,
         repeat: Option<Duration>,
+        repeat_count: Option<usize>,
+    ) {
+        self.run_job_inner(ctrl, exec, delay, repeat, repeat_count)
+            .await;
+        if self.active_count() == 0 {
+            let cb = self
+                .inner
+                .on_jobs_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+    }
+
+    async fn run_job_inner(
+        &self,
+        ctrl: Arc<JobControl>,
+        exec: JobExecWithProgress,
+        delay: Option<Duration>,
+        repeat: Option<Duration>,
+        repeat_count: Option<usize>,
     ) {
         let token = ctrl.cancel.clone();
+        let mut runs = 0usize;
         if let Some(delay) = delay {
             if !sleep_or_cancel(delay, &token).await {
                 finish_cancelled(&ctrl);
@@ -800,6 +857,16 @@ impl JobManager {
                 Err(e) => e.code(),
             };
             ctrl.set_exit_code(code);
+            runs += 1;
+            if repeat_count.is_some_and(|limit| runs >= limit) {
+                let state = if code == 0 {
+                    JobState::Done
+                } else {
+                    JobState::Failed
+                };
+                ctrl.set_state(state);
+                return;
+            }
             if let Some(interval) = repeat {
                 ctrl.set_state(JobState::Queued);
                 if !sleep_or_cancel(interval, &token).await {

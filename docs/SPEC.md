@@ -54,11 +54,12 @@ raw_command    → quote/site 命令是否可用
 ### 2.1 EBNF
 
 ```ebnf
-script      := (line | newline)* ;
-line        := pipeline ( (';' | '&&' | '||' | '&') pipeline )* [ '&' ] ;
-pipeline    := group ( '|' group )* ;                      (* P2 *)
-group       := '(' script ')' | simple_cmd ;
-simple_cmd  := word ( whitespace word )* ;
+script        := (line | newline)* ;
+line          := pipeline ( (';' | '&&' | '||' | '&') pipeline )* [ '&' ] ;
+pipeline      := redirectable ( '|' redirectable )* ;
+redirectable  := ( group | simple_cmd ) ( ('>' | '>>') word )? ;
+group         := '(' script ')' | simple_cmd ;
+simple_cmd    := word ( whitespace word )* ;
 word        := unquoted | single_quoted | double_quoted | escaped ;
 unquoted    := [^ \t\r\n;'&|()<>#]+ ;
 single_quoted := "'" [^']* "'" ;
@@ -70,7 +71,9 @@ comment     := '#' [^\n]* ;                                (* 仅行首或空白
 - `&` 紧跟一条命令或 `(...)` 时表示后台执行；单独 `&&` 为逻辑与。
 - `\` 在双引号内仅转义 `"`、`\`、`$`、`\n`；在词外转义任意字符。
 - 变量替换 `$VAR` / `${VAR}`：仅支持由 `set` 定义的字符串变量与少数内置（`HOME`, `USER`, `LFTP_VERSION`），未定义替换为空串（P2）。
-- 词法错误（未闭合引号、非法 `&`）报解析错误，退出码 2，停止当前脚本。
+- 输出重定向 `>`（截断）/ `>>`（追加）将左侧命令或命令组的 **stdout** 写到目标文件，stderr 不受影响；目标打开失败报 `redirection: cannot open` 并返回 1。输入重定向 `<` 不支持（解析报错 `input redirection '<' is not supported`，退出码 2）。
+- 管道 `|` 自左向右串行执行，上一阶段的 stdout 经有界缓冲交给下一阶段的 stdin（大输出溢写临时文件并在完成后清理），退出码为最后一段；与 lftp/Unix 的并发流式 OS 管道不同。
+- 词法错误（未闭合引号、非法 `&`、残缺的 `>`/`>>`/`|`）报带行列的解析错误，退出码 2，停止当前脚本。
 
 ### 2.2 AST 与执行规则
 
@@ -82,7 +85,8 @@ pub enum Node {
     And(Box<Node>, Box<Node>),
     Or(Box<Node>, Box<Node>),
     Background(Box<Node>),
-    Pipe(Vec<Node>), // P2
+    Redirect { inner: Box<Node>, target: String, append: bool },
+    Pipe(Vec<Node>),
 }
 ```
 
@@ -92,7 +96,8 @@ pub enum Node {
 | `And(a,b)` | 执行 `a`，仅当 `a.exit==0` 执行 `b` |
 | `Or(a,b)` | 执行 `a`，仅当 `a.exit!=0` 执行 `b` |
 | `Background(n)` | 提交给 JobManager，立即返回 `exit=0` 与 job id |
-| `Pipe` (P2) | 将左侧 stdout 接到右侧 stdin，退出码为最后一段 |
+| `Redirect{inner,target,append}` | 在 stdout 指向 `target`（截断或追加）的子运行时执行 `inner`，stderr 保持不变 |
+| `Pipe(parts)` | 每阶段 stdout 写入 `PipeStdin`（有界缓冲、大输出溢写临时文件），下一阶段从该缓冲读 stdin；退出码为最后一段，内建 `cat` 无参数时读取管道 stdin；未知命令名按 `/bin/sh -c` 本地执行 |
 
 ### 2.3 命令别名与缩写
 
@@ -202,7 +207,7 @@ FTP `CWD`/`MLSD` 失败时的回退顺序：
 7. 全部失败 → Error::Auth（不放行连接）
 ```
 
-主机密钥：默认校验 `~/.ssh/known_hosts`（`HostKeyAlgorithms` 兼容 ssh-ed25519 / ecdsa / rsa-sha2-*）；不匹配 → 拒绝；`sftp:auto-confirm=true` 或 `ssl:verify-certificate=false` 时可跳过并记录警告。
+主机密钥：默认校验 `~/.ssh/known_hosts`（`HostKeyAlgorithms` 兼容 ssh-ed25519 / ecdsa / rsa-sha2-*）；不匹配或 `@revoked` → 拒绝；`sftp:auto-confirm=true`（或 `ssl:verify-certificate=false`、`ssh_config` 中 `StrictHostKeyChecking=no|off|accept-new`）时接受**未知**密钥并将其回写到 `known_hosts` 并输出 SHA256 指纹警告，但绝不覆盖不匹配/已吊销密钥（详见 §7）。
 
 ### 5.4 `get` / `get1` / `reget` 判定表
 
@@ -266,10 +271,21 @@ FTP `CWD`/`MLSD` 失败时的回退顺序：
   | source/target 为 URL | 使用该 URL 的会话（支持 `file://` 与两个不同远程会话） |
 - 互斥/冲突：
   - `--only-newer` 与 `-c` 不可同时用（与 lftp 一致，报错）；
+  - `--only-missing` 与 `--only-existing`/`--transfer-all` 互斥；`--only-existing` 与 `--transfer-all` 互斥；
+  - `-L/--dereference` 与 `--no-symlinks` 互斥；`--ascii` 与 `-c` 互斥；
   - `--recursion=missing|newer` 与 `--scan-all-first`/`--depth-first`/`--no-empty-dirs` 互斥；
   - `--delete-excluded` 隐含 `--delete`；`--Move` = `--Remove-source-dirs`；`--no-empty-dirs` 隐含 `--depth-first`；`-a` = `--allow-chown --allow-suid --no-umask`。
 - `--newer-than` / `--older-than` 参数：可为本地文件路径（取该文件 mtime）或时间表达式（`now-7days`、`yesterday`、`2026-01-01`）。
 - `--size-range=RANGE`：`100K-1M`、`-500K`（上限）、`1M-`（下限）。
+- A4 新增/完成选项：
+  - `-O DIR` / `--target-directory=DIR`：等价于显式给出 target，优先于位置参数推导；
+  - `--file=PAT` / `-f PAT` 与 `--directory=PAT` / `-F PAT`：可多次给出，按 glob 匹配并编译为与过滤规则合取的包含规则；所有 `--file`/`--directory` 需落在同一基目录；
+  - `--skip-noaccess`：跳过无读权限的源条目而不中止；
+  - `--overwrite` / `--no-overwrite`：覆盖时原地写入或先删后建（默认 `--no-overwrite` 语义）；
+  - `--ascii`：执行 CRLF↔LF 转换并隐含 `--ignore-size`（与 `-c` 互斥）；
+  - `--use-cache`：在本次 mirror 的目录扫描中启用列表缓存（减少重复 `LIST`/`MLSD`，缓存每轮开始清空，不跨命令持久化）；
+  - `--loop`：有变更则重复扫描，最多 1024 轮，无延迟/重试退避；`--on-change=CMD` 在变更后由 CLI 通过脚本解释器执行（`--dry-run`/`--script` 下零副作用）；`--max-errors` / `--log=FILE` / `-v` 控制错误阈值、日志与详细度。
+- 两远端中转判定：**不是 FXP**。当 `source` 与 `target` 均为非本地远端 URL 时，按两阶段执行 `source remote → 本地临时中转目录 → target remote`（中转目录名 `moftp-mirror-*`，成功/失败/取消均清理）；`--dry-run`/`--script` 输出两段命令序列（下载 `get ...` 与上传 `put ...`，路径以 `/relay/...` 表示）且不触碰磁盘。
 
 ### 5.8 mirror 过滤引擎
 
@@ -288,6 +304,7 @@ return result
 - `-*-from=FILE` 在解析阶段展开为多条规则，顺序与文件行序一致；忽略空行与 `#` 开头行。
 - 正则用 `regex::Regex`（`RegexBuilder::case_insensitive(false)`），glob 用 `globset::Glob`。
 - 目录被排除时不递归进入；`-e --delete-excluded` 时目标侧匹配排除的文件/目录会被删除。
+- `--file`/`--directory` 的选择规则编译为包含规则，与 `filters` 合取（先满足选择范围，再按 include/exclude 顺序判定）；`--skip-noaccess` 在扫描阶段跳过权限不足的条目。
 
 ### 5.9 mirror 差异判定表
 
@@ -307,7 +324,9 @@ return result
 - 符号链接：默认镜像创建符号链接（`-p` 不影响）；`--no-symlinks` 跳过；`-L/--dereference` 按文件传输其内容；`mirror -R` 遇符号链接默认跳过（与 lftp 一致，FTP 无法建链接），`-RL` 上传指向内容。
 - `--delete`：目标侧存在而源侧不存在的文件/目录被删除；`--delete-excluded`：连被排除的也删；`--delete-first`：删除动作先于传输。
 - `--no-empty-dirs`：只创建含待传文件的目录。
+- `--ascii`：传输时执行 CRLF↔LF 转换并隐含 `--ignore-size`；`--overwrite`/`--no-overwrite` 决定目标文件是原地覆盖还是先删后建。
 - 权限：`-p/--no-perms` 不设置权限；`-a` 尝试 chown/suid 并忽略 umask。
+- 符号链接事实（A5）：MLSD 未携带 `type=OS.unix=slink:*` 且 FEAT 提示支持 POSIX LIST 时，通过 `LIST -la` 按名称合并 `->` 链接事实（`ls` 默认显示点文件，`-A`/`--almost-all` 隐藏）；`mirror` 据此识别链接而非按普通文件展开。
 
 `TransferPlan` 结构确保 `--dry-run`/`--script` 与实际执行共用同一计划：
 ```
@@ -345,6 +364,8 @@ symlinks:    Vec<PlanSymlink>   # ln -s <target> <link>
 - `CancellationToken` 由 `tokio::sync::watch::channel(false)` 实现；传输循环每次读取 64KiB 后检查 token。
 - `kill` 先置 token，再等待 `JoinHandle`（最多 3s），超时则强制 abort；无论如何都要清理临时文件与子任务。
 - `wait` 无参数等待所有非 Stopped 作业；带 id 等待指定作业并返回其退出码。
+- 退出策略 `exit [wait|bg|kill]`（B4）：`wait`（默认）等待作业与队列排空后退出；`bg` 在当前进程保留后台作业与队列并等待其自然结束后 `std::process::exit`，**不 fork/setsid**（非独立会话守护进程）；`kill` 取消所有作业与队列并立即退出。非 kill 退出自动启动处于停止状态的队列，`exit kill` 不启动（见 §6.2）。
+- `cmd:at-*` 钩子（B1.1）：`cmd:at-finish` 在全部作业完成时触发一次、`cmd:at-queue-finish` 在队列全部完成时触发一次；`cmd:at-background`/`cmd:at-exit`/`cmd:at-exit-bg`/`cmd:at-exit-fg` 按退出策略触发、`cmd:at-terminate` 在进程实际终止时触发，均只触发一次且由内建脚本解释器执行（含重入保护）。
 
 ### 6.2 队列语义
 
@@ -352,12 +373,15 @@ symlinks:    Vec<PlanSymlink>   # ln -s <target> <link>
 - `queue stop`：停止取新项，当前运行项继续；`queue start`：恢复；`queue` 无参：打印状态（若队列不存在则创建空停止队列）。
 - `queue -n idx <cmd>` 插入到 idx 前；`-d [idx|glob]` 删除；`-m <idx|glob> [dest]` 移动（dest 省略则移到末尾）。
 - `start [label]` / `stop [label]` 为 queue start/stop 的别名。
+- 非 `exit kill` 退出时自动 `start_all()` 启动停止的队列并等待其排空（最多 30s 等待空闲）；`exit kill` 与 SIGINT/SIGTERM 不启动且立即取消队列。
 
 ### 6.3 并发与限流
 
 - 两层信号量：`net:connection-limit` 限制全局协议连接/ worker 数；`xfer:parallel` 与 `mirror -P N` / `get -P N` 限制单命令内文件并行数。
-- `RateLimiter` 全局单例，读取 `net:limit-rate`（每连接）与 `net:limit-total-rate`（全局合计）；`set` 修改立即生效。
-- `at <time> -- <cmd>` 与 `repeat` 产生的作业受同一 JobManager 管理，可被 `jobs`/`kill` 看到。
+- `RateLimiter` 全局单例，读取 `net:limit-rate`/`net:limit-total-rate`（令牌桶速率）与 B1.1 字节配额 `net:limit-max`（每会话）/ `net:limit-total-max`（全局）；`set` 修改立即生效。与 lftp 不同，配额为累计传输字节上限，超出即报错中止（lftp 中为未用速率的令牌桶突发上限，见 §9）。
+- `at <time> -- <cmd>`（B5）支持 `HH:MM[:SS]`（可加 `today`/`tomorrow`）、`now±Ns`（`s/m/h/d`）、`now`/`today`/`yesterday`/`week ago`/`N days ago`/`tomorrow` 及本地文件 mtime；过去时间立即执行。
+- `repeat [-d delay] [-c count] [interval] <cmd>`（B5）按 `interval` 周期执行，`-d` 指定首次延迟，`-c` 限定执行次数（可选）；均受同一 JobManager 管理，可被 `jobs`/`kill` 看到。
+- FTP 长传输保活（B1.4）：`ftp:nop-interval` 控制间隔（0 关闭），`ftp:use-site-idle` 切换 `NOOP` → `SITE IDLE <net:idle>`；与 `FtpReader::finish()`（A1）配合避免 `[426]` 告警。
 
 ---
 
@@ -366,13 +390,19 @@ symlinks:    Vec<PlanSymlink>   # ln -s <target> <link>
 | 路径 | 内容 | 受控变量 |
 |---|---|---|
 | `/etc/moftp.conf`, `~/.moftrc`, `${XDG_CONFIG_HOME:-~/.config}/moftp/rc` | 启动 `set`/`alias`/`bookmark` 脚本 | `--norc` |
+| `${HOME}/.ssh/config`（或 `SSH_CONFIG` 指定文件） | SFTP 连接别名、用户/端口/身份文件/主机密钥策略 | `SSH_CONFIG` |
+| `~/.ssh/known_hosts`（`UserKnownHostsFile` 首项或 `MOFTP_KNOWN_HOSTS` 覆盖） | SSH 主机密钥校验与自动确认回写 | `sftp:auto-confirm`, `StrictHostKeyChecking` |
 | `${XDG_DATA_HOME:-~/.local/share}/moftp/history` | rustyline 历史 | `cmd:history-size`, `cmd:save-rl-history` |
 | `${XDG_DATA_HOME:-~/.local/share}/moftp/bookmarks` | `name\turl` 每行一条 | `bmk:save-passwords`（默认 false，保存时剔除 password） |
-| `${XDG_STATE_HOME:-~/.local/share}/moftp/cwd` | 每站点上次 cwd | `cmd:save-cwd-history` |
+| `${XDG_STATE_HOME:-~/.local/share}/moftp/cwd` | 预留的每站点 cwd 持久化路径（当前未接线） | `cmd:save-cwd-history` 仅接受/持久化 |
 | `<local>.lftp-pget-status` | pget 分块进度 | — |
 | `.moftp-tmp-<pid>-<seq>` / `.moftp-part-<id>-<i>` | 传输临时文件（退出/失败必清理） | `xfer:use-temp-file` |
 
 `bm:<name>/path` 解析：查书签 `<name>` 得到基础 URL，将 `/path` 追加到其 path 后；未找到书签报错。
+
+`~/.ssh/config`（B2）在 SFTP 连接前应用：支持 `Host`（含 `*`/`?`/`!` 模式）、`HostName`、`User`、`Port`、`IdentityFile`（累加）、`IdentitiesOnly`、`PreferredAuthentications`、`PubkeyAuthentication`、`PasswordAuthentication`、`Include`（递归深度上限 8）、`UserKnownHostsFile`（取首项）、`StrictHostKeyChecking`；支持 `%d`/`%h`/`%r`/`%u`/`%%` 标记与 `~/` 展开；单值选项首个获得值生效。`Match` 块与未知指令静默跳过（见 §9）。
+
+`StrictHostKeyChecking` 映射（B5）：`no`/`off`/`accept-new` → 自动确认（等价于 `sftp:auto-confirm=true`）；`ask`/`yes` 及其他值 → 严格非交互校验（未知密钥直接拒绝，**不弹出确认提示**）。`sftp:auto-confirm=true`（B3）在主机密钥为 `Unknown` 时接受并以 `<host 或 [host]:port> <algorithm> <base64>` 格式追加回写 `known_hosts`（0600 权限、`<path>.lock` 文件锁，输出 SHA256 指纹警告）；`Mismatch` 或 `@revoked` 始终拒绝，自动确认不能覆盖。
 
 ---
 
@@ -395,10 +425,17 @@ symlinks:    Vec<PlanSymlink>   # ln -s <target> <link>
 
 ---
 
-## 9. 已知偏差与降级清单（同步到 COMPATIBILITY.md）
+## 9. 已知偏差与降级清单（同步到 COMPATIBILITY.md §4）
 
-1. **vsftpd TLS session reuse**：若 rustls 无法向数据连接复用 TLS session，则对要求 session reuse 的 vsftpd 配置标注为已知限制（pure-ftpd / FileZilla Server 无此要求）。
-2. **FXP、代理、MODE Z、FISH、HTTP、BitTorrent、Lua module**：不实现。
-3. **输出重定向与管道**：P2（脚本 `>` / `|` 视工期决定）。
-4. **FTP LIST 非标准格式**：按 `Unknown` 降级，size/mtime 缺失时 mirror 按「无法判断→传输」处理。
+1. **vsftpd TLS session reuse**：rustls 不为 FTP 数据连接复用控制通道 TLS session；对要求 `require_ssl_reuse=YES` 的 vsftpd 部署可能报 `522`/`426`，**用户已确认不要求支持**（pure-ftpd / pyftpdlib TLS / FileZilla Server 无此要求）。
+2. **FXP、代理、MODE Z、FISH、HTTP、BitTorrent、Lua module**：明确不实现；两远端 `mirror` 经本地临时中转（非 FXP）。
+3. **输入重定向 `<` 与管道流式差异**：`>` / `>>` / `|` 已支持（§2），`<` 不支持；管道为阶段串行缓冲执行，非并发流式 OS 管道。
+4. **FTP LIST 非标准格式**：按 `Unknown` 降级，size/mtime 缺失时 mirror 按「无法判断→传输」处理；MLSD 缺符号链接事实时由 A5 的 `LIST -la` 合并补足。
 5. **符号链接上传**：FTP 不支持；`mirror -R` 默认跳过符号链接，`-RL` 上传目标内容。
+6. **`net:limit-max` / `net:limit-total-max` 语义差异**：moftp 为每会话/全局累计传输字节配额，lftp 为 `net:limit-rate` / `net:limit-total-rate` 未用速率累积上限；`net:limit-rate` 亦不支持 `down:up` 冒号分别限速。
+7. **`exit bg` 未 fork/setsid**：在当前进程内保留后台作业/队列直至结束，不建立独立会话；`cmd:at-*` 钩子与 `at`/`repeat` 由内建脚本解释器执行，`at` 过去时间立即执行。
+8. **`ssh_config` 子集与 `StrictHostKeyChecking=ask` 不交互**：`Match`、`ProxyJump`/`ProxyCommand`、`ForwardAgent`、`ControlMaster`、`HostKeyAlgorithms` 等未支持而静默跳过；`ask` 不弹终端提示，按严格校验处理。
+9. **`xfer:clobber` / `xfer:make-backup` 默认值差异**：moftp 为 `yes`/`no`，lftp 为 `no`/`yes`；其余覆盖/自动改名/备份逻辑已按 lftp 优先级实现。
+10. **未接线变量**：`ftp:sync-mode`（无命令流水线）、`xfer:rate-period`/`xfer:rate-precise`（令牌桶周期固定）等仅接受并持久化，不改变协议/计时行为。
+11. **`mirror` 残留限制**：`--loop` 无退避（最多 1024 轮）、`--use-cache` 仅单次 mirror 扫描内有效、`--on-change` 经内建脚本解释器执行。
+12. **编码范围**：`encoding_rs` 的 WHATWG 编码集，不支持 Linux `locale`/ICONV 专有别名。

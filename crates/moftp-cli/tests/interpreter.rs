@@ -2,8 +2,11 @@
 //! aliases, startup options and background jobs (WBS T8.1–T8.5).
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+
+use tempfile::TempDir;
 
 use async_trait::async_trait;
 use moftp::commands::{
@@ -418,4 +421,272 @@ async fn execute_script_alias_loop_and_exit_propagation() {
     assert_eq!(exec::execute_script(&rt, "exit 9; echo nope").await, 9);
     assert!(rt.exit_requested());
     assert_eq!(rt.exit_code(), 9);
+}
+
+// ---------------------------------------------------------------------------
+// A3: output redirection (`>`, `>>`) and pipelines (`|`)
+// ---------------------------------------------------------------------------
+
+fn run_in(script: &str, dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_moftp"))
+        .arg("--norc")
+        .arg("-c")
+        .arg(script)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .output()
+        .expect("failed to spawn moftp")
+}
+
+fn read(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name)).unwrap()
+}
+
+#[test]
+fn redirect_create_truncate_and_append() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in(
+        "echo first > a.txt; echo second >> a.txt; echo third > a.txt; ! cat a.txt",
+        p,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "third\n");
+    assert_eq!(read(p, "a.txt"), "third\n");
+}
+
+#[test]
+fn redirect_keeps_stderr_on_terminal() {
+    let dir = TempDir::new().unwrap();
+    let out = run_in("set bogus > out.txt; echo visible", dir.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "visible\n");
+    assert!(
+        stderr(&out).contains("unknown variable 'bogus'"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(read(dir.path(), "out.txt"), "");
+}
+
+#[test]
+fn pipe_to_external_command() {
+    let dir = TempDir::new().unwrap();
+    let out = run_in("! printf 'alpha\nbeta\ngamma\n' | grep bet", dir.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "beta\n");
+}
+
+#[test]
+fn multi_stage_pipe_left_to_right() {
+    let dir = TempDir::new().unwrap();
+    let out = run_in("! printf 'c\na\nb\n' | sort | head -2 | wc -l", dir.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "2");
+}
+
+#[test]
+fn pipe_exit_code_is_last_stage() {
+    let dir = TempDir::new().unwrap();
+    let out = run_in("echo hi | false", dir.path());
+    assert_eq!(out.status.code(), Some(1));
+
+    let out = run_in("echo hi | false | wc -l", dir.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out).trim(), "0");
+
+    let out = run_in(
+        "! printf 'x\n' | grep nomatch || echo recovered",
+        dir.path(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "recovered\n");
+}
+
+#[test]
+fn pipe_and_redirection_with_and_or() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in("! printf 'foo\nbar\n' | grep foo && echo ok", p);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "foo\nok\n");
+
+    let out = run_in(
+        "! printf 'c\na\nb\n' | sort > sorted.txt && ! cat sorted.txt",
+        p,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a\nb\nc\n");
+    assert_eq!(read(p, "sorted.txt"), "a\nb\nc\n");
+}
+
+#[test]
+fn group_redirection_and_background_redirection() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in(
+        "(echo g1; echo g2) > group.txt; echo bgreg > bg.txt &; echo fg; wait",
+        p,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "fg\n");
+    assert_eq!(read(p, "group.txt"), "g1\ng2\n");
+    assert_eq!(read(p, "bg.txt"), "bgreg\n");
+}
+
+#[test]
+fn get_then_pipe_to_head_and_redirect() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    std::fs::write(p.join("x.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+    let out = run_in(
+        &format!(
+            "open file://{}; get x.txt -o got.txt && cat got.txt | head -3 > head.txt; ! cat head.txt",
+            p.display()
+        ),
+        p,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "l1\nl2\nl3\n");
+    assert_eq!(read(p, "head.txt"), "l1\nl2\nl3\n");
+}
+
+#[test]
+fn redirect_error_on_invalid_and_readonly_targets() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in("echo hi > missing_dir/f.txt; echo after", p);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "after\n");
+    assert!(
+        stderr(&out).contains("redirection: cannot open"),
+        "{}",
+        stderr(&out)
+    );
+
+    let ro = p.join("readonly");
+    std::fs::create_dir(&ro).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let out = run_in(
+        &format!("echo hi > {}/denied.txt; echo still-alive", ro.display()),
+        p,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out), "still-alive\n");
+    assert!(
+        stderr(&out).contains("redirection: cannot open"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!ro.join("denied.txt").exists());
+}
+
+#[test]
+fn pipe_failure_respects_fail_exit() {
+    let dir = TempDir::new().unwrap();
+    let out = run_in(
+        "set cmd:fail-exit yes; echo hi | false; echo never",
+        dir.path(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+}
+
+#[test]
+fn parse_errors_for_incomplete_redirections_and_pipes() {
+    let dir = TempDir::new().unwrap();
+    for script in [
+        "echo hi >",
+        "echo hi >> ; echo next",
+        "echo hi | > out.txt",
+        "echo hi > | cat",
+        "echo a | | echo b",
+        "echo a >>> out.txt",
+    ] {
+        let out = run_in(script, dir.path());
+        assert_eq!(out.status.code(), Some(2), "script={script}");
+        assert_eq!(stdout(&out), "", "script={script}");
+        assert!(
+            stderr(&out).contains("line 1,"),
+            "script={script}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn quoted_special_character_redirection_targets() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in(
+        r#"echo 'a > b | c' > 'file name.txt'; echo second >> "it's #1.txt"; echo 中文 > 文\ 件.txt; ! cat 'file name.txt'; ! cat "it's #1.txt"; ! cat '文 件.txt'"#,
+        p,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a > b | c\nsecond\n中文\n");
+    assert_eq!(read(p, "file name.txt"), "a > b | c\n");
+    assert_eq!(read(p, "it's #1.txt"), "second\n");
+    assert_eq!(read(p, "文 件.txt"), "中文\n");
+}
+
+#[test]
+fn builtin_cat_reads_pipe_stdin() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in("echo piped | cat", p);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "piped\n");
+
+    let out = run_in("echo piped | cat > copy.txt; ! cat copy.txt", p);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "piped\n");
+    assert_eq!(read(p, "copy.txt"), "piped\n");
+}
+
+#[test]
+fn large_pipe_output_spills_without_oom_or_temp_leaks() {
+    let dir = TempDir::new().unwrap();
+    let out = run_in("! seq 1 150000 | wc -l", dir.path());
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "150000");
+
+    let out = run_in(
+        &format!(
+            "! seq 1 150000 | sort -r | head -2 > {}/big.txt; ! cat {}/big.txt",
+            dir.path().display(),
+            dir.path().display()
+        ),
+        dir.path(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "99999\n99998\n");
+    let leaked: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".moftp-pipe-"))
+        .collect();
+    assert!(leaked.is_empty(), "leaked spill files: {leaked:?}");
+}
+
+#[test]
+fn external_stderr_inherited_when_stdout_redirected() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let out = run_in(
+        "! sh -c 'echo out-line; echo err-line >&2' > captured.txt; echo done",
+        p,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "done\n");
+    assert_eq!(read(p, "captured.txt"), "out-line\n");
+    assert!(stderr(&out).contains("err-line"), "{}", stderr(&out));
 }

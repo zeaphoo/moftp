@@ -17,6 +17,7 @@ use moftp_core::path::{
     normalize_remote, split_words,
 };
 use moftp_core::types::{ConnectionUrl, Entry, EntryKind, Protocol};
+use moftp_transfer::ops::finish_reader;
 use moftp_transfer::session::Session as RemoteSession;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -193,7 +194,12 @@ impl ListOpts {
         allow_recursive: bool,
         dash_d_depth: bool,
     ) -> Result<(Self, Vec<String>)> {
-        let mut opts = Self::default();
+        // lftp leaves dotfile visibility to the server by default (FTP LIST
+        // normally includes them); `-A` explicitly filters them client-side.
+        let mut opts = Self {
+            all: true,
+            ..Self::default()
+        };
         let mut positional = Vec::new();
         let mut tokens: Vec<String> = defaults.to_vec();
         tokens.extend_from_slice(args);
@@ -236,6 +242,7 @@ impl ListOpts {
             } else if arg.starts_with("--") {
                 match arg {
                     "--all" => opts.all = true,
+                    "--almost-all" => opts.all = false,
                     "--long" => opts.long = true,
                     "--directory" => opts.dir = true,
                     "--classify" => opts.classify = true,
@@ -258,6 +265,7 @@ impl ListOpts {
                     match c {
                         'l' => opts.long = true,
                         'a' => opts.all = true,
+                        'A' => opts.all = false,
                         'R' if allow_recursive => opts.recursive = true,
                         '1' => opts.one = true,
                         'F' => opts.classify = true,
@@ -1924,6 +1932,7 @@ async fn read_remote(session: &RemoteSession, path: &str, force_gzip: bool) -> R
     let mut reader = session.fs.read_range(path, 0, None).await?;
     let mut data = Vec::new();
     reader.read_to_end(&mut data).await?;
+    finish_reader(&mut reader).await?;
     if force_gzip || (data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b) {
         let mut out = Vec::new();
         GzDecoder::new(Cursor::new(data))
@@ -1937,6 +1946,24 @@ async fn read_remote(session: &RemoteSession, path: &str, force_gzip: bool) -> R
 
 async fn run_cat(ctx: &CommandCtx, args: &[String], gzip: bool, pager: bool) -> CommandResult {
     if args.is_empty() {
+        // In a pipeline, `cat` without operands prints its stdin context.
+        if let Some(stdin) = ctx.pipe_stdin() {
+            let mut all = match stdin.read_all() {
+                Ok(data) => data,
+                Err(e) => return fail(ctx, &Error::Io(e)),
+            };
+            if gzip || (all.len() >= 2 && all[0] == 0x1f && all[1] == 0x8b) {
+                let mut out = Vec::new();
+                if let Err(e) = GzDecoder::new(Cursor::new(all)).read_to_end(&mut out) {
+                    return fail(ctx, &Error::Io(e));
+                }
+                all = out;
+            }
+            if let Err(e) = ctx.stdout().write_bytes(&all) {
+                return fail(ctx, &Error::Io(e));
+            }
+            return CommandResult::ok();
+        }
         return fail_msg(ctx, 2, "cat: missing file operand");
     }
     let session = match current_session(ctx) {

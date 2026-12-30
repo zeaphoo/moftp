@@ -4,6 +4,7 @@
 //! Every parser is total: malformed lines yield `None` (or an `EntryKind::Unknown`
 //! fallback entry) instead of panicking.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -551,6 +552,36 @@ pub fn parse_lines(lines: &[String], dir: &str, timezone: &str) -> Vec<Entry> {
     entries
 }
 
+/// Merge POSIX `LIST -l` symlink facts (`name -> target`) into an MLSD listing
+/// by name. Only entries with a `->` target are corrected, so ordinary files
+/// and directories keep their MLSD metadata unchanged.
+pub fn merge_posix_symlinks(
+    entries: &mut [Entry],
+    posix_lines: &[String],
+    dir: &str,
+    timezone: &str,
+) {
+    let links: BTreeMap<String, Entry> = posix_lines
+        .iter()
+        .filter_map(|line| parse_posix(line, dir, timezone))
+        .filter(|e| e.kind == EntryKind::Link && e.link_target.is_some())
+        .map(|e| (e.name.clone(), e))
+        .collect();
+    if links.is_empty() {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        if let Some(link) = links.get(entry.name.as_str()) {
+            entry.kind = EntryKind::Link;
+            entry.link_target = link.link_target.clone();
+            entry.size = link.size;
+            entry.perms = link.perms;
+            entry.modified = link.modified;
+            entry.raw = link.raw.clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +603,36 @@ mod tests {
         assert_eq!(fmt, ListFormat::Fallback);
         assert_eq!(e.unwrap().kind, EntryKind::Unknown);
         assert!(parse_line("", "/root", "UTC").0.is_none());
+    }
+
+    #[test]
+    fn merge_posix_symlinks_corrects_mlsd_entries_by_name() {
+        let mlsd = [
+            "type=file;size=12;modify=20260101000000;UNIX.mode=0644; README.txt".to_string(),
+            "type=file;size=12;modify=20260101000000;UNIX.mode=0644; link.txt".to_string(),
+            "type=dir;modify=20260101000000;UNIX.mode=0755; dir_link".to_string(),
+        ];
+        let mut entries = parse_lines(&mlsd, "/root", "UTC");
+        let posix = [
+            "-rw-r--r-- 1 owner group 12 2026-01-01 00:00 README.txt".to_string(),
+            "lrwxrwxrwx 1 owner group 10 2026-01-01 00:00 link.txt -> README.txt".to_string(),
+            "lrwxrwxrwx 1 owner group 4 2026-01-01 00:00 dir_link -> sub1".to_string(),
+        ];
+        merge_posix_symlinks(&mut entries, &posix, "/root", "UTC");
+
+        let readme = entries.iter().find(|e| e.name == "README.txt").unwrap();
+        assert_eq!(readme.kind, EntryKind::File);
+        assert_eq!(readme.size, Some(12));
+        assert_eq!(readme.link_target, None);
+
+        let link = entries.iter().find(|e| e.name == "link.txt").unwrap();
+        assert_eq!(link.kind, EntryKind::Link);
+        assert_eq!(link.link_target.as_deref(), Some("README.txt"));
+        assert_eq!(link.size, Some(10));
+        assert_eq!(link.perms, Some(0o120777));
+
+        let dir_link = entries.iter().find(|e| e.name == "dir_link").unwrap();
+        assert_eq!(dir_link.kind, EntryKind::Link);
+        assert_eq!(dir_link.link_target.as_deref(), Some("sub1"));
     }
 }

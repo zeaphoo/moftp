@@ -2,7 +2,7 @@
 //!
 //! Produces tokens with 1-based line/column positions so parse errors can
 //! report exact locations. Supported constructs: `;`, `&&`, `||`, `&`, `|`,
-//! `(`, `)`, `<`, `>`, `'...'`, `"..."`, `\`, newlines and `#` comments.
+//! `(`, `)`, `<`, `>`, `>>`, `'...'`, `"..."`, `\`, newlines and `#` comments.
 
 use std::fmt;
 
@@ -18,8 +18,10 @@ pub enum TokenKind {
     Pipe,
     LParen,
     RParen,
-    /// `<` or `>`; reserved for P2 redirection, rejected by the parser.
+    /// `<` or `>` (single-character redirection / unsupported input redirect).
     Redirect(char),
+    /// `>>` (append output redirection).
+    Append,
     Newline,
     Eof,
 }
@@ -43,6 +45,7 @@ impl Token {
             TokenKind::LParen => "'('".into(),
             TokenKind::RParen => "')'".into(),
             TokenKind::Redirect(c) => format!("'{c}'"),
+            TokenKind::Append => "'>>'".into(),
             TokenKind::Newline => "newline".into(),
             TokenKind::Eof => "end of script".into(),
         }
@@ -198,10 +201,20 @@ impl Lexer {
                         col,
                     });
                 }
-                '<' | '>' => {
+                '>' => {
+                    self.bump();
+                    let kind = if self.peek() == Some('>') {
+                        self.bump();
+                        TokenKind::Append
+                    } else {
+                        TokenKind::Redirect('>')
+                    };
+                    tokens.push(Token { kind, line, col });
+                }
+                '<' => {
                     self.bump();
                     tokens.push(Token {
-                        kind: TokenKind::Redirect(c),
+                        kind: TokenKind::Redirect('<'),
                         line,
                         col,
                     });
@@ -459,6 +472,37 @@ mod tests {
                 .filter(|t| matches!(t.kind, TokenKind::Redirect(_)))
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn append_and_pipe_vs_or_tokens() {
+        let toks = tokenize("a >> b | c || d && e > f").unwrap();
+        let kinds: Vec<_> = toks.into_iter().map(|t| t.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TokenKind::Word("a".into()),
+                TokenKind::Append,
+                TokenKind::Word("b".into()),
+                TokenKind::Pipe,
+                TokenKind::Word("c".into()),
+                TokenKind::OrIf,
+                TokenKind::Word("d".into()),
+                TokenKind::AndIf,
+                TokenKind::Word("e".into()),
+                TokenKind::Redirect('>'),
+                TokenKind::Word("f".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn operators_inside_quotes_are_words() {
+        assert_eq!(
+            words(r#"echo '>' '>>' '|' "a > b | c""#),
+            ["echo", ">", ">>", "|", "a > b | c"]
         );
     }
 }

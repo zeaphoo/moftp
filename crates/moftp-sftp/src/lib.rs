@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod io;
 pub mod known_hosts;
+pub mod ssh_config;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -24,7 +25,7 @@ use russh_sftp::protocol::{FileAttributes, Status, StatusCode};
 use tokio::sync::{RwLock, RwLockReadGuard};
 
 use crate::auth::AuthConfig;
-use crate::known_hosts::{HostKeyVerdict, KnownHosts};
+use crate::known_hosts::{append_known_host, KnownHosts};
 
 struct Session {
     handle: Handle<SftpHandler>,
@@ -57,12 +58,14 @@ impl SftpHandler {
         public: &russh::keys::PublicKey,
     ) -> std::result::Result<bool, String> {
         if self.auth.auto_confirm {
-            tracing::warn!(
-                "accepting unverified SSH host key for {}:{} (sftp:auto-confirm or ssl:verify-certificate=false)",
-                self.host,
-                self.port
-            );
-            return Ok(true);
+            return known_hosts::verify_or_learn(
+                &self.host,
+                self.port,
+                public,
+                self.auth.known_hosts.as_deref(),
+                true,
+            )
+            .map(|_| true);
         }
         let path = match &self.auth.known_hosts {
             Some(p) => p.clone(),
@@ -76,21 +79,18 @@ impl SftpHandler {
             tracing::warn!("{warning}");
         }
         let fingerprint = auth::key_fingerprint(public);
-        match known.verify(&self.host, self.port, public) {
-            HostKeyVerdict::Trusted => Ok(true),
-            HostKeyVerdict::Revoked => Err(format!(
-                "SSH host key for {}:{} is @revoked in {} ({fingerprint})",
-                self.host,
-                self.port,
-                path.display()
-            )),
-            HostKeyVerdict::Mismatch => Err(format!(
-                "SSH host key mismatch for {}:{} in {} ({fingerprint}); refusing connection",
-                self.host,
-                self.port,
-                path.display()
-            )),
-            HostKeyVerdict::Unknown => {
+        let verdict = known.verify(&self.host, self.port, public);
+        match verdict {
+            known_hosts::HostKeyVerdict::Trusted => Ok(true),
+            known_hosts::HostKeyVerdict::Revoked => {
+                known_hosts::verify_or_learn(&self.host, self.port, public, Some(&path), false)
+                    .map(|_| true)
+            }
+            known_hosts::HostKeyVerdict::Mismatch => {
+                known_hosts::verify_or_learn(&self.host, self.port, public, Some(&path), false)
+                    .map(|_| true)
+            }
+            known_hosts::HostKeyVerdict::Unknown => {
                 if let Some(interactive) = &self.auth.interactive {
                     if interactive
                         .confirm_host_key(&self.host, self.port, &fingerprint)
@@ -101,16 +101,14 @@ impl SftpHandler {
                             self.host,
                             self.port
                         );
+                        if let Err(e) = append_known_host(&self.host, self.port, public, &path) {
+                            tracing::warn!("failed to record accepted host key: {e}");
+                        }
                         return Ok(true);
                     }
                 }
-                Err(format!(
-                    "SSH host key for {}:{} is not in {} ({fingerprint}); \
-                     refusing connection (add it to known_hosts or set sftp:auto-confirm)",
-                    self.host,
-                    self.port,
-                    path.display()
-                ))
+                known_hosts::verify_or_learn(&self.host, self.port, public, Some(&path), false)
+                    .map(|_| true)
             }
         }
     }
@@ -140,6 +138,8 @@ impl russh::client::Handler for SftpHandler {
 /// SFTP implementation of [`RemoteFs`].
 pub struct SftpBackend {
     url: ConnectionUrl,
+    /// Target URL after `~/.ssh/config` (`HostName`, `Port`, `User`) resolution.
+    effective_url: ConnectionUrl,
     settings: Settings,
     auth: AuthConfig,
     inner: Arc<RwLock<Option<Session>>>,
@@ -194,10 +194,22 @@ impl SftpBackend {
         // an explicit AuthConfig was supplied by the caller.
         auth.auto_confirm |=
             settings.bool("sftp:auto-confirm") || !settings.bool("ssl:verify-certificate");
-        let (handle, sftp, initial_cwd) = connect_session(&url, &auth, &settings).await?;
+        // Apply ~/.ssh/config (SSH_CONFIG override) right before connecting.
+        // Explicit URL / CLI user, port and AuthConfig.known_hosts win.
+        let effective = ssh_config::SshConfig::load_default().effective_for(&url, &auth);
+        auth.identity_files = effective.identity_files;
+        auth.identities_only |= effective.identities_only;
+        auth.pubkey_authentication = effective.pubkey_authentication;
+        auth.password_authentication = effective.password_authentication;
+        auth.preferred_authentications = effective.preferred_authentications;
+        auth.known_hosts = effective.known_hosts;
+        auth.auto_confirm |= effective.auto_confirm;
+        let (handle, sftp, initial_cwd) =
+            connect_session(&effective.connect_url, &auth, &settings).await?;
         let initial_cwd = normalize_remote(&initial_cwd);
         Ok(Self {
             url,
+            effective_url: effective.connect_url,
             settings,
             auth,
             inner: Arc::new(RwLock::new(Some(Session {
@@ -666,7 +678,7 @@ impl RemoteFs for SftpBackend {
 
     async fn reconnect(&self) -> Result<()> {
         let saved_cwd = self.cwd.lock().unwrap().clone();
-        let (handle, sftp, home) = connect_session(&self.url, &self.auth, &self.settings)
+        let (handle, sftp, home) = connect_session(&self.effective_url, &self.auth, &self.settings)
             .await
             .map_err(|e| match e {
                 Error::Timeout | Error::Auth(_) => e,

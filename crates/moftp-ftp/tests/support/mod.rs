@@ -31,6 +31,10 @@ pub struct TestServerConfig {
     pub pass: String,
     pub tls: Option<TlsMode>,
     pub allow_mlsd: bool,
+    /// Advertise MLST `perm*` in FEAT (POSIX LIST -l capability).
+    pub posix_list_feat: bool,
+    /// Emit `type=OS.unix=slink:*` in MLSD (false emulates pyftpdlib).
+    pub mlsd_slink_facts: bool,
     pub allow_rest: bool,
     pub epsv_supported: bool,
     /// Override the IP printed in PASV (to exercise `ftp:fix-pasv-address`).
@@ -47,6 +51,8 @@ impl Default for TestServerConfig {
             pass: "testpass".into(),
             tls: None,
             allow_mlsd: true,
+            posix_list_feat: false,
+            mlsd_slink_facts: true,
             allow_rest: true,
             epsv_supported: true,
             pasv_ip_override: None,
@@ -286,8 +292,13 @@ fn perms_of(meta: &std::fs::Metadata) -> u32 {
     }
 }
 
-fn mlsd_line(name: &str, meta: &std::fs::Metadata, target: Option<&str>) -> String {
-    let kind = if let Some(t) = target {
+fn mlsd_line(
+    name: &str,
+    meta: &std::fs::Metadata,
+    target: Option<&str>,
+    slink_facts: bool,
+) -> String {
+    let kind = if let Some(t) = target.filter(|_| slink_facts) {
         format!("type=OS.unix=slink:{t}")
     } else if meta.is_dir() {
         "type=dir".into()
@@ -345,7 +356,12 @@ fn posix_line(name: &str, meta: &std::fs::Metadata, target: Option<&str>) -> Str
     )
 }
 
-fn list_dir_lines(root: &Path, vdir: &str, mlsd: bool) -> Result<String, String> {
+fn list_dir_lines(
+    root: &Path,
+    vdir: &str,
+    mlsd: bool,
+    slink_facts: bool,
+) -> Result<String, String> {
     let fs_dir = root.join(vdir.trim_start_matches('/'));
     let mut items = Vec::new();
     for entry in std::fs::read_dir(&fs_dir).map_err(|e| format!("550 {e}"))? {
@@ -368,7 +384,7 @@ fn list_dir_lines(root: &Path, vdir: &str, mlsd: bool) -> Result<String, String>
     let mut out = String::new();
     for (name, meta, target) in items {
         if mlsd {
-            out.push_str(&mlsd_line(&name, &meta, target.as_deref()));
+            out.push_str(&mlsd_line(&name, &meta, target.as_deref(), slink_facts));
         } else {
             out.push_str(&posix_line(&name, &meta, target.as_deref()));
         }
@@ -467,7 +483,11 @@ async fn handle_client(
                 let mut feat = String::from("211-Features:\r\n");
                 if cfg.allow_mlsd {
                     feat.push_str(" MLSD\r\n");
-                    feat.push_str(" MLST size*;modify*;UNIX.mode*;type*\r\n");
+                    if cfg.posix_list_feat {
+                        feat.push_str(" MLST perm*;size*;modify*;UNIX.mode*;type*\r\n");
+                    } else {
+                        feat.push_str(" MLST size*;modify*;UNIX.mode*;type*\r\n");
+                    }
                 }
                 feat.push_str(" SIZE\r\n MDTM\r\n UTF8\r\n");
                 if cfg.allow_rest {
@@ -656,6 +676,12 @@ async fn handle_client(
                     send(&mut io, "502 MLSD not implemented\r\n").await?;
                     continue;
                 }
+                // Allow POSIX LIST option flags such as `-la` or `-a`.
+                let arg = arg
+                    .split_whitespace()
+                    .rev()
+                    .find(|tok| !tok.starts_with('-'))
+                    .unwrap_or("");
                 let (vdir, _) = match resolve_path(&cfg.root, &session.cwd, arg) {
                     Ok(v) => v,
                     Err(e) => {
@@ -668,7 +694,7 @@ async fn handle_client(
                     send(&mut io, "550 Not a directory\r\n").await?;
                     continue;
                 }
-                let body = match list_dir_lines(&cfg.root, &vdir, mlsd) {
+                let body = match list_dir_lines(&cfg.root, &vdir, mlsd, cfg.mlsd_slink_facts) {
                     Ok(b) => b,
                     Err(e) => {
                         send(&mut io, &format!("{e}\r\n")).await?;
@@ -717,7 +743,13 @@ async fn handle_client(
                                 &mut io,
                                 &format!(
                                     "250-Listing\r\n {}\r\n250 End\r\n",
-                                    mlsd_line(&name, &meta, target.as_deref()).trim_end()
+                                    mlsd_line(
+                                        &name,
+                                        &meta,
+                                        target.as_deref(),
+                                        cfg.mlsd_slink_facts,
+                                    )
+                                    .trim_end()
                                 ),
                             )
                             .await?;

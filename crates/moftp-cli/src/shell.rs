@@ -327,6 +327,7 @@ impl Shell {
         registry.register(Arc::new(XferCommands));
         registry.register(Arc::new(JobsCommands));
         runtime.set_registry(registry.clone());
+        runtime.wire_hooks();
         runtime
             .sessions()
             .set_interactive_auth(Arc::new(InteractivePassword));

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -8,8 +9,25 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use crate::error::Result;
 use crate::types::{Caps, ConnectionUrl, Entry, Protocol};
 
-pub type BoxReader = Pin<Box<dyn AsyncRead + Send + Unpin>>;
+pub use futures_util::future::BoxFuture;
+
+/// Object-safe supertrait for boxed readers. `Any` allows transfer layers to
+/// detect readers that own a protocol-level transfer stream needing explicit
+/// finalization.
+pub trait ReadAny: AsyncRead + Send + Unpin + Any {}
+impl<T: AsyncRead + Send + Unpin + Any> ReadAny for T {}
+
+pub type BoxReader = Pin<Box<dyn ReadAny>>;
 pub type BoxWriter = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
+
+/// Optional completion hook for readers backed by a protocol transfer.
+///
+/// Calling [`finish`](Self::finish) after EOF finalizes the transfer and reads
+/// the server's completion reply, avoiding a dropped-stream warning and making
+/// transfer errors visible to the caller.
+pub trait FinishableRead: AsyncRead + Send + Unpin {
+    fn finish(&mut self) -> BoxFuture<'_, Result<()>>;
+}
 
 /// Protocol-agnostic remote filesystem. All commands and transfer operations
 /// are implemented against this trait.

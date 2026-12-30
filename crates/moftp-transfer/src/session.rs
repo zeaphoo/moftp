@@ -184,6 +184,16 @@ impl SessionManager {
             auth.auto_confirm |= tpl.auto_confirm;
             auth.max_auth_tries = tpl.max_auth_tries;
         }
+        // `~/.ssh/config` (SSH_CONFIG override) supplies user/port/identity/
+        // known_hosts hints; explicit URL and template values win.
+        let eff = moftp_sftp::ssh_config::SshConfig::load_default().effective_for(url, &auth);
+        auth.identity_files = eff.identity_files;
+        auth.identities_only |= eff.identities_only;
+        auth.pubkey_authentication = eff.pubkey_authentication;
+        auth.password_authentication = eff.password_authentication;
+        auth.preferred_authentications = eff.preferred_authentications;
+        auth.known_hosts = eff.known_hosts;
+        auth.auto_confirm |= eff.auto_confirm;
         auth
     }
 
@@ -199,13 +209,18 @@ impl SessionManager {
     }
 
     /// Synchronize the shared rate limiter with `net:limit-rate` /
-    /// `net:limit-total-rate`. Hot `set` changes take effect on the next call.
+    /// `net:limit-total-rate` and the byte quotas `net:limit-max` /
+    /// `net:limit-total-max`. Hot `set` changes take effect on the next call.
     pub fn sync_rate_limiter(&self) {
         let s = settings_read(&self.settings);
         let total = s.int("net:limit-total-rate");
         let per = s.int("net:limit-rate");
         let rate = if total > 0 { total } else { per };
         self.limiter.set_rate(rate.max(0) as u64);
+        self.limiter.set_limits(
+            s.int("net:limit-max").max(0) as u64,
+            s.int("net:limit-total-max").max(0) as u64,
+        );
     }
 
     pub fn settings(&self) -> SharedSettings {
@@ -219,6 +234,13 @@ impl SessionManager {
     pub fn rate_limiter(&self) -> RateLimiter {
         self.sync_rate_limiter();
         self.limiter.clone()
+    }
+
+    /// Per-session/connection rate limiter sharing the global rate bucket and
+    /// `net:limit-total-max` quota, with an independent `net:limit-max` budget.
+    pub fn session_rate_limiter(&self) -> RateLimiter {
+        self.sync_rate_limiter();
+        self.limiter.new_session_limiter()
     }
 
     /// Root cancellation token; cancelling it aborts every in-flight transfer.

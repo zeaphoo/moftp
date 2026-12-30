@@ -14,10 +14,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use moftp_core::error::Error;
-use moftp_core::fs::RemoteFs;
+use moftp_core::fs::{FinishableRead, ReadAny, RemoteFs};
 use moftp_core::settings::Settings;
 use moftp_core::types::{ConnectionUrl, EntryKind, Protocol};
-use moftp_ftp::FtpBackend;
+use moftp_ftp::{FtpBackend, FtpReader};
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::TcpListener;
 
@@ -558,6 +558,120 @@ async fn mdtm_is_utc() {
     let fs = connected(&server, Protocol::Ftp, Settings::default()).await;
     let t = fs.mdtm("README.txt").await.unwrap().unwrap();
     assert_eq!(t.timestamp() as u64, contract::FIXTURE_MTIME.as_secs());
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mlsd_symlink_facts_report_link_and_target() {
+    let root = fixture_dir("mlsd-slink");
+    let _fixture = contract::setup_fixture(&root);
+    std::os::unix::fs::symlink("README.txt", root.join("link.txt")).unwrap();
+    let server = TestServer::start(TestServerConfig {
+        root: root.clone(),
+        mlsd_slink_facts: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let fs = connected(&server, Protocol::Ftp, Settings::default()).await;
+    let entries = fs.list(None).await.unwrap();
+    let link = entries.iter().find(|e| e.name == "link.txt").unwrap();
+    assert_eq!(link.kind, EntryKind::Link);
+    assert_eq!(link.link_target.as_deref(), Some("README.txt"));
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn list_options_are_sent_with_list_fallback() {
+    let root = fixture_dir("list-options");
+    let _fixture = contract::setup_fixture(&root);
+    let server = TestServer::start(TestServerConfig {
+        root: root.clone(),
+        allow_mlsd: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mut settings = Settings::default();
+    settings.set_str("ftp:list-options", "-a").unwrap();
+    let fs = connected(&server, Protocol::Ftp, settings).await;
+    assert!(fs.list(None).await.is_ok());
+    let cmds = server.commands.lock().await.clone();
+    assert!(
+        cmds.iter().any(|c| c.starts_with("LIST -a")),
+        "expected LIST with ftp:list-options, got {cmds:?}"
+    );
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mlsd_without_slink_facts_cross_checks_posix_list() {
+    let root = fixture_dir("posix-cross-check");
+    let _fixture = contract::setup_fixture(&root);
+    std::os::unix::fs::symlink("README.txt", root.join("link.txt")).unwrap();
+    let server = TestServer::start(TestServerConfig {
+        root: root.clone(),
+        allow_mlsd: true,
+        posix_list_feat: true,
+        mlsd_slink_facts: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let fs = connected(&server, Protocol::Ftp, Settings::default()).await;
+    let entries = fs.list(None).await.unwrap();
+    let link = entries.iter().find(|e| e.name == "link.txt").unwrap();
+    assert_eq!(link.kind, EntryKind::Link);
+    assert_eq!(link.link_target.as_deref(), Some("README.txt"));
+    assert_eq!(link.size, Some("README.txt".len() as u64));
+    let cmds = server.commands.lock().await.clone();
+    assert!(
+        cmds.iter().any(|c| c.starts_with("LIST -la")),
+        "expected POSIX LIST -la cross-check, got {cmds:?}"
+    );
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn reader_finish_completes_transfer_and_releases_control() {
+    let root = fixture_dir("finish");
+    let _fixture = contract::setup_fixture(&root);
+    let server = TestServer::start(TestServerConfig {
+        root: root.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let fs = connected(&server, Protocol::Ftp, Settings::default()).await;
+    let mut reader = fs.read_range("README.txt", 0, None).await.unwrap();
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, b"moftp test!\n");
+    let obj: &mut dyn ReadAny = reader.as_mut().get_mut();
+    let ftp = (obj as &mut dyn std::any::Any)
+        .downcast_mut::<FtpReader>()
+        .expect("FTP reader");
+    FinishableRead::finish(ftp).await.unwrap();
+    // A second finish is idempotent, and the next control command succeeds
+    // without having to drain a pending transfer reply.
+    FinishableRead::finish(ftp).await.unwrap();
+    fs.noop().await.unwrap();
+
+    // Limited reads must also finalize cleanly.
+    let mut reader = fs.read_range("README.txt", 0, Some(5)).await.unwrap();
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).await.unwrap();
+    assert_eq!(data, b"moftp");
+    let obj: &mut dyn ReadAny = reader.as_mut().get_mut();
+    let ftp = (obj as &mut dyn std::any::Any)
+        .downcast_mut::<FtpReader>()
+        .expect("FTP reader");
+    FinishableRead::finish(ftp).await.unwrap();
+    fs.noop().await.unwrap();
     server.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

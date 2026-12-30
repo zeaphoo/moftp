@@ -61,6 +61,8 @@ impl ScanTree {
 pub struct ScanResult {
     pub tree: ScanTree,
     pub errors: Vec<String>,
+    /// Directories skipped because listing failed with `--skip-noaccess`.
+    pub skipped_noaccess: Vec<String>,
 }
 
 /// One side of a mirror: a `DynFs` rooted at `root`, with optional directory
@@ -135,7 +137,10 @@ impl Side {
         if self.is_local() {
             format!("file:{full}")
         } else {
-            let mut base = self.session.url.redacted();
+            // `full` already carries the path; avoid duplicating url.path.
+            let mut url = self.session.url.clone();
+            url.path = None;
+            let mut base = url.redacted();
             while base.ends_with('/') {
                 base.pop();
             }
@@ -155,6 +160,10 @@ impl Side {
             self.root.clone(),
             self.lcwd.clone(),
         ))
+    }
+
+    pub fn set_cache_enable(&mut self, enable: bool) {
+        self.cache_enable = enable;
     }
 
     pub fn invalidate_cache(&self) {
@@ -248,6 +257,26 @@ fn too_many_errors(errors: &[String], opts: &MirrorOpts) -> bool {
     opts.max_errors.is_some_and(|max| errors.len() >= max)
 }
 
+/// True when an error indicates missing read/list permission on the source.
+pub fn is_noaccess_error(err: &Error) -> bool {
+    let s = err.to_string().to_ascii_lowercase();
+    s.contains("permission denied")
+        || s.contains("access denied")
+        || s.contains("eacces")
+        || s.contains("no permission")
+        || s.contains("not permitted")
+        || s.contains("forbidden")
+        || (s.contains("550") && !s.contains("not found") && !s.contains("no such file"))
+}
+
+/// Source entry has no read permission bits according to its `perms` fact.
+fn has_read_access(entry: &Entry) -> bool {
+    match entry.perms {
+        Some(p) => (p & 0o444) != 0,
+        None => true,
+    }
+}
+
 /// Recursively scan one side. `other_tree` enables `--recursion=missing|newer`.
 pub async fn scan_side(
     side: &Side,
@@ -296,6 +325,20 @@ async fn scan_dir(
     let listing = match side.list_cached(list_path).await {
         Ok(v) => v,
         Err(e) => {
+            if opts.skip_noaccess && is_noaccess_error(&e) {
+                let node = DirNode {
+                    path: rel.to_string(),
+                    entries: Vec::new(),
+                    symlink_target: None,
+                    error: None,
+                };
+                if rel.is_empty() {
+                    result.tree.root = node.clone();
+                }
+                result.tree.dirs.insert(rel.to_string(), node);
+                result.skipped_noaccess.push(rel.to_string());
+                return;
+            }
             let msg = status_err(e, &side.full(rel));
             let node = DirNode {
                 path: rel.to_string(),
@@ -331,6 +374,9 @@ async fn scan_dir(
             break;
         }
         let entry_rel = ScanTree::entry_rel(rel, &entry.name);
+        if opts.skip_noaccess && !has_read_access(&entry) {
+            continue;
+        }
         if entry.kind == EntryKind::Link {
             if !dereference {
                 result.tree.entries.insert(entry_rel, entry);
@@ -378,7 +424,9 @@ async fn scan_dir(
                     }
                 }
                 Err(e) => {
-                    result.errors.push(status_err(e, &entry.path));
+                    if !(opts.skip_noaccess && is_noaccess_error(&e)) {
+                        result.errors.push(status_err(e, &entry.path));
+                    }
                 }
             }
             continue;
@@ -410,6 +458,10 @@ async fn scan_dir(
             cancel,
         ))
         .await;
+        if result.skipped_noaccess.contains(&entry_rel) {
+            result.tree.entries.remove(&entry_rel);
+            result.tree.dirs.remove(&entry_rel);
+        }
         chain.pop();
     }
 }

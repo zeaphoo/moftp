@@ -135,9 +135,7 @@ async fn run(cli: Cli) -> i32 {
         }
         if runtime.exit_requested() {
             let code = runtime.exit_code();
-            let _ = queue.shutdown().await;
-            cleanup_temp_files(&[]);
-            return code;
+            return finalize_exit(&runtime, code, flags.sigint.load(Ordering::Relaxed)).await;
         }
     }
 
@@ -151,17 +149,6 @@ async fn run(cli: Cli) -> i32 {
     if let Some(text) = script {
         let syntax_error = parse(&text).is_err();
         let _ = shell.execute_script(&text).await;
-        if flags.sigterm.load(Ordering::Relaxed) {
-            jobs.shutdown_with(ExitPolicy::Kill).await;
-            cleanup_temp_files(&[]);
-            return 143;
-        }
-        let _ = queue.wait_idle(Duration::from_secs(30)).await;
-        let _ = queue.shutdown().await;
-        cleanup_temp_files(&[]);
-        if syntax_error {
-            return 2;
-        }
         let mut code = if runtime.exit_requested() {
             runtime.exit_code()
         } else {
@@ -169,6 +156,14 @@ async fn run(cli: Cli) -> i32 {
         };
         if flags.sigint.load(Ordering::Relaxed) && code == 0 {
             code = 130;
+        }
+        let killed = flags.sigterm.load(Ordering::Relaxed) || flags.sigint.load(Ordering::Relaxed);
+        code = finalize_exit(&runtime, code, killed).await;
+        if flags.sigterm.load(Ordering::Relaxed) && !syntax_error {
+            return 143;
+        }
+        if syntax_error {
+            return 2;
         }
         return code;
     }
@@ -190,12 +185,61 @@ async fn run(cli: Cli) -> i32 {
         cleanup_temp_files(&[]);
         return 143;
     }
-    let _ = queue.wait_idle(Duration::from_secs(30)).await;
-    let _ = queue.shutdown().await;
-    cleanup_temp_files(&[]);
     if flags.sigint.load(Ordering::Relaxed) && code == 0 {
         code = 130;
     }
+    finalize_exit(&runtime, code, flags.sigint.load(Ordering::Relaxed)).await
+}
+
+/// Shared exit finalization for `-e`, `-c`/`-f` and the REPL (B1.1, B4).
+///
+/// - `Kill` / signals cancel jobs and queues immediately.
+/// - Non-kill exits auto-start stopped queues and wait for them to drain.
+/// - `ExitPolicy::Background` does not wait or cancel: jobs and queues keep
+///   running in this process until completion, at which point `at-terminate`
+///   fires, temp files are cleaned and the process exits with `code`.
+async fn finalize_exit(rt: &Runtime, code: i32, killed: bool) -> i32 {
+    let policy = rt.jobs().exit_policy();
+    if killed || policy == ExitPolicy::Kill {
+        rt.jobs().shutdown_with(ExitPolicy::Kill).await;
+        rt.queue().shutdown().await;
+        cleanup_temp_files(&[]);
+        return code;
+    }
+    // B4.2: lftp starts stopped queues when exiting (unless killed).
+    rt.queue().start_all();
+    if policy == ExitPolicy::Background {
+        rt.fire_exit_hooks(ExitPolicy::Background).await;
+        if rt.jobs().active_count() == 0 && !rt.queue().has_pending() {
+            rt.fire_terminate_hook().await;
+            let _ = rt.queue().shutdown().await;
+            cleanup_temp_files(&[]);
+            return code;
+        }
+        let jobs = rt.jobs().clone();
+        let queue = rt.queue().clone();
+        let runtime = rt.clone();
+        tokio::spawn(async move {
+            let _ = queue.wait_idle(Duration::from_secs(3600)).await;
+            let _ = jobs.wait(None).await;
+            tokio::task::yield_now().await;
+            runtime.fire_terminate_hook().await;
+            let _ = queue.shutdown().await;
+            cleanup_temp_files(&[]);
+            std::process::exit(code.clamp(0, 255) as u8 as i32);
+        });
+        // Keep the tokio runtime alive so background jobs continue; the
+        // detached monitor terminates the process when they finish.
+        std::future::pending::<()>().await;
+        return code;
+    }
+    let _ = rt.queue().wait_idle(Duration::from_secs(30)).await;
+    let _ = rt.jobs().wait(None).await;
+    tokio::task::yield_now().await;
+    rt.fire_exit_hooks(ExitPolicy::Wait).await;
+    rt.fire_terminate_hook().await;
+    let _ = rt.queue().shutdown().await;
+    cleanup_temp_files(&[]);
     code
 }
 

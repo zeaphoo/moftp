@@ -97,6 +97,9 @@ pub async fn captured_runtime(rt: &Runtime) -> Runtime {
             completion_cache: Mutex::new(CompletionCache::default()),
             progress: RwLock::new(base.progress()),
             repl_mode: AtomicBool::new(false),
+            pipe_stdin: Mutex::new(None),
+            hook_active: Arc::clone(&base.inner.hook_active),
+            fired_hooks: Arc::clone(&base.inner.fired_hooks),
         }),
     }
 }
@@ -471,7 +474,7 @@ impl Command for At {
     }
 
     fn help(&self) -> &'static str {
-        "at <time> -- <command> - schedule a command once (HH:MM, now+5m, +1h)"
+        "at <time> -- <command> - schedule a command once (HH:MM, now+5m, tomorrow, week ago, <file>)"
     }
 
     async fn run(&self, ctx: &mut CommandCtx, args: &[String]) -> CommandResult {
@@ -509,6 +512,7 @@ impl Command for Repeat {
 
     async fn run(&self, ctx: &mut CommandCtx, args: &[String]) -> CommandResult {
         let mut delay = Duration::ZERO;
+        let mut count: Option<usize> = None;
         let mut interval: Option<Duration> = None;
         let mut i = 0usize;
         while i < args.len() {
@@ -527,9 +531,15 @@ impl Command for Repeat {
                 };
                 i += 1;
             } else if arg == "-c" || arg == "--count" {
-                // Count limit is accepted for lftp compatibility; jobs are
-                // cancelled with `kill <id>` or `kill all`.
-                i += 2;
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return fail_msg(ctx, 2, "repeat -c: missing count");
+                };
+                match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => count = Some(n),
+                    _ => return fail_msg(ctx, 2, format!("repeat -c: invalid count '{raw}'")),
+                }
+                i += 1;
             } else {
                 break;
             }
@@ -547,11 +557,9 @@ impl Command for Repeat {
         let text = args[i..].join(" ");
         let child = captured_runtime(&ctx.runtime).await;
         let exec = captured_exec(child, text.clone());
-        let id = if delay.is_zero() {
-            ctx.scheduler().repeat(interval, exec)
-        } else {
-            ctx.scheduler().repeat_with_delay(delay, interval, exec)
-        };
+        let id = ctx
+            .scheduler()
+            .repeat_with_count(delay, interval, count, exec);
         ctx.runtime.set_last_job_id(id);
         ctx.output_line(&format!("[{id}] repeat {text}"));
         CommandResult::ok()
